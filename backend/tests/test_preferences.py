@@ -5,7 +5,7 @@ import json
 
 from mercury import config
 
-DEFAULTS = {"default_permission_mode": "acceptEdits", "default_model": "claude-opus-5-5", "agent_settings_access": "change", "agent_notifications": True, "session_open_scroll": "last_message"}
+DEFAULTS = {"default_permission_mode": "acceptEdits", "default_model": "claude-opus-5-5", "agent_settings_access": "change", "agent_notifications": True, "session_open_scroll": "last_message", "archive_done_tasks_after_days": 7, "agent_browser": False}
 
 
 def test_defaults_when_nothing_saved(client):
@@ -108,6 +108,12 @@ def test_agent_cannot_widen_its_own_access(client):
     text, err = _call("update_settings", changes={"agent_settings_access": "off", "default_permission_mode": "plan"})
     assert err and "Only the user" in text
     assert client.get("/api/preferences").json() == DEFAULTS  # nothing applied, not even the allowed key
+
+
+def test_agent_cannot_give_itself_a_browser(client):
+    text, err = _call("update_settings", changes={"agent_browser": True})
+    assert err and "Only the user" in text
+    assert client.get("/api/preferences").json()["agent_browser"] is False
 
 
 def test_agent_access_off_hides_settings(client):

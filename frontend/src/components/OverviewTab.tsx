@@ -13,8 +13,8 @@ export function OverviewTab({ project, onOpenRun }: Props) {
   const tasks = useLoader(() => api.tasks(project.id), [project.id]);
   const runs = useLoader(() => api.runs(project.id), [project.id]);
   const git = useLoader(
-    () => (project.repo_path ? api.git(project.id) : Promise.resolve(null)),
-    [project.id, project.repo_path],
+    () => (project.repo_path && project.kind === "code" ? api.git(project.id) : Promise.resolve(null)),
+    [project.id, project.repo_path, project.kind],
   );
 
   const counts = TASK_COLUMNS.map((c) => ({ ...c, n: tasks.data?.filter((t) => t.status === c.status).length ?? 0 }));
@@ -39,42 +39,44 @@ export function OverviewTab({ project, onOpenRun }: Props) {
         </div>
       </div>
 
-      <div className="card">
-        <h3>Repository</h3>
-        {!project.repo_path && <p className="faint">Link a local folder in Settings to see git status and run agents.</p>}
-        {git.error && <p className="error-text">{git.error}</p>}
-        {git.data && (
-          <>
-            <div className="row muted" style={{ marginBottom: 8, flexWrap: "wrap" }}>
-              <span>
-                Branch <code>{git.data.branch ?? "(no commits)"}</code>
-              </span>
-              {git.data.ahead !== null && (
+      {project.kind === "code" && (
+        <div className="card">
+          <h3>Repository</h3>
+          {!project.repo_path && <p className="faint">Link a local folder in Settings to see git status and run agents.</p>}
+          {git.error && <p className="error-text">{git.error}</p>}
+          {git.data && (
+            <>
+              <div className="row muted" style={{ marginBottom: 8, flexWrap: "wrap" }}>
                 <span>
-                  ↑{git.data.ahead} ↓{git.data.behind}
+                  Branch <code>{git.data.branch ?? "(no commits)"}</code>
                 </span>
-              )}
-              <span>{git.data.changed_files.length} uncommitted change(s)</span>
-              <span className="spacer" />
-              <button className="btn small" onClick={git.reload}>
-                Refresh
-              </button>
-            </div>
-            <ul className="list">
-              {git.data.commits.map((c) => (
-                <li key={c.sha}>
-                  <code className="faint commit-sha">{c.short_sha}</code>
-                  <span className="commit-subject">{c.subject}</span>
-                  <span className="faint commit-meta" title={`${c.author} · ${c.date}`}>
-                    {c.author} · {timeAgo(c.date)}
+                {git.data.ahead !== null && (
+                  <span>
+                    ↑{git.data.ahead} ↓{git.data.behind}
                   </span>
-                </li>
-              ))}
-              {git.data.commits.length === 0 && <li className="faint">No commits yet.</li>}
-            </ul>
-          </>
-        )}
-      </div>
+                )}
+                <span>{git.data.changed_files.length} uncommitted change(s)</span>
+                <span className="spacer" />
+                <button className="btn small" onClick={git.reload}>
+                  Refresh
+                </button>
+              </div>
+              <ul className="list">
+                {git.data.commits.map((c) => (
+                  <li key={c.sha}>
+                    <code className="faint commit-sha">{c.short_sha}</code>
+                    <span className="commit-subject">{c.subject}</span>
+                    <span className="faint commit-meta" title={`${c.author} · ${c.date}`}>
+                      {c.author} · {timeAgo(c.date)}
+                    </span>
+                  </li>
+                ))}
+                {git.data.commits.length === 0 && <li className="faint">No commits yet.</li>}
+              </ul>
+            </>
+          )}
+        </div>
+      )}
 
       <div className="card">
         <h3>Recent agent runs</h3>

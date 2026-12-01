@@ -32,7 +32,7 @@ export function Sidebar({ projects, selectedId, onSelect, onNew, page, onOpenPag
       key={p.id}
       className={`project-item ${!page && p.id === selectedId ? "active" : ""}`}
       onClick={() => onSelect(p.id)}
-      title={p.scratch ? "Sessions that don't belong to a project" : (p.repo_path ?? undefined)}
+      title={p.scratch ? "Sessions that don't belong to a project" : p.kind === "personal" ? "Personal project" : (p.repo_path ?? undefined)}
     >
       {p.scratch ? (
         <svg className="nav-icon scratch-icon" style={{ color: p.color }} viewBox="0 0 16 16" aria-hidden="true">

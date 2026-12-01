@@ -3,8 +3,8 @@ from __future__ import annotations
 from fastapi import APIRouter, HTTPException
 from sqlmodel import select
 
-from ..models import Task, TaskCreate, TaskUpdate, utcnow
-from ..services import attachments
+from ..models import Task, TaskCreate, TaskRead, TaskUpdate, utcnow
+from ..services import attachments, task_archive, task_tree
 from ..services.mercury_tools import next_position
 from .deps import SessionDep, get_project_or_404
 
@@ -12,6 +12,13 @@ router = APIRouter(prefix="/api", tags=["tasks"])
 
 # Pictures one task can hold. A run on the task sends them all with its first message.
 MAX_TASK_IMAGES = attachments.MAX_IMAGES
+
+
+def _check_parent(session, task: Task, parent_id: int | None) -> None:
+    try:
+        task_tree.check_parent(session, task, parent_id)
+    except task_tree.TaskTreeError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _save_images(images: list[str], room: int) -> list[str]:
@@ -23,16 +30,18 @@ def _save_images(images: list[str], room: int) -> list[str]:
         raise HTTPException(400, str(exc)) from exc
 
 
-@router.get("/projects/{project_id}/tasks", response_model=list[Task])
+@router.get("/projects/{project_id}/tasks", response_model=list[TaskRead])
 def list_tasks(project_id: int, session: SessionDep):
     get_project_or_404(session, project_id)
-    return session.exec(select(Task).where(Task.project_id == project_id).order_by(Task.position, Task.id)).all()
+    query = select(Task).where(Task.project_id == project_id).order_by(Task.position, Task.id)
+    return task_archive.read(session.exec(query).all())
 
 
-@router.post("/projects/{project_id}/tasks", response_model=Task, status_code=201)
+@router.post("/projects/{project_id}/tasks", response_model=TaskRead, status_code=201)
 def create_task(project_id: int, body: TaskCreate, session: SessionDep):
     get_project_or_404(session, project_id)
     task = Task.model_validate(body.model_dump(exclude={"add_images"}), update={"project_id": project_id})
+    _check_parent(session, task, task.parent_id)
     if "position" not in body.model_fields_set:
         task.position = next_position(session, project_id, task.status)
     task.images = _save_images(body.add_images, MAX_TASK_IMAGES)
@@ -43,7 +52,7 @@ def create_task(project_id: int, body: TaskCreate, session: SessionDep):
         attachments.delete(task.images)
         raise
     session.refresh(task)
-    return task
+    return task_archive.read([task])[0]
 
 
 def _get_task(session, task_id: int) -> Task:
@@ -53,15 +62,17 @@ def _get_task(session, task_id: int) -> Task:
     return task
 
 
-@router.get("/tasks/{task_id}", response_model=Task)
+@router.get("/tasks/{task_id}", response_model=TaskRead)
 def get_task(task_id: int, session: SessionDep):
-    return _get_task(session, task_id)
+    return task_archive.read([_get_task(session, task_id)])[0]
 
 
-@router.patch("/tasks/{task_id}", response_model=Task)
+@router.patch("/tasks/{task_id}", response_model=TaskRead)
 def update_task(task_id: int, body: TaskUpdate, session: SessionDep):
     task = _get_task(session, task_id)
     changes = body.model_dump(exclude_unset=True, exclude={"images", "add_images"})
+    if "parent_id" in changes:
+        _check_parent(session, task, changes["parent_id"])
     current = list(task.images or [])
     kept = current
     if body.images is not None:
@@ -85,13 +96,14 @@ def update_task(task_id: int, body: TaskUpdate, session: SessionDep):
         raise
     attachments.delete(removed)
     session.refresh(task)
-    return task
+    return task_archive.read([task])[0]
 
 
 @router.delete("/tasks/{task_id}", status_code=204)
 def delete_task(task_id: int, session: SessionDep):
     task = _get_task(session, task_id)
     images = list(task.images or [])
+    task_tree.lift_children(session, task)  # its subtasks move up a level rather than going with it
     session.delete(task)
     session.commit()
     attachments.delete(images)

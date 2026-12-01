@@ -157,12 +157,16 @@ export const api = {
     get<AgentRun[]>(`/api/projects/${projectId}/runs${taskId == null ? "" : `?task_id=${taskId}`}`),
   run: (id: number) => get<AgentRun>(`/api/runs/${id}`),
   runEvents: (id: number) => get<AgentEvent[]>(`/api/runs/${id}/events`),
+  /** Whether each file these runs' file tools touched still exists, keyed by the path the agent used. */
+  editedFiles: (runIds: number[]) =>
+    get<Record<string, boolean>>(`/api/edited-files?${new URLSearchParams(runIds.map((id) => ["run_id", String(id)]))}`),
   startRun: (
     projectId: number,
     body: {
       prompt: string;
       task_id?: number | null;
-      permission_mode: PermissionMode;
+      /** Absent: the project's default, else the app's (the same goes for the model). */
+      permission_mode?: PermissionMode | null;
       model?: AgentModel | null;
       max_budget_usd?: number | null;
       /** base64 image data (no data: prefix) */
@@ -199,6 +203,8 @@ export const api = {
 /** Desktop bridge exposed by Electron's preload script (absent in a plain browser). */
 export interface MercuryBridge {
   pickFolder(): Promise<string | null>;
+  /** The full paths of the files the user picked; empty if they cancelled. */
+  pickFiles(): Promise<string[]>;
   openExternal(url: string): Promise<void>;
   /** Show a desktop notification and flash the taskbar; clicking it fires onOpenRun. */
   notify(n: { title: string; body: string; projectId: number; runId: number }): void;

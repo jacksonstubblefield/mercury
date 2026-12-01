@@ -11,10 +11,10 @@ A desktop app I use to keep track of my projects. Every project gets a board, do
 
 ## What's in it
 
-- **Projects**: point one at a local git repo. It picks up the GitHub repo from `origin`.
-- **Board**: kanban for tasks. Hand a task to an agent and it moves itself along the board as the agent works on it.
+- **Projects**: point one at a local git repo. It picks up the GitHub repo from `origin`. Or make it a personal one for non-code stuff.
+- **Board**: kanban for tasks, which can have subtasks (and those can too). Hand a task to an agent and it moves itself along the board as the agent works on it. Old done tasks get archived.
 - **Docs**: the project's memory. Agents read and write them as they go, so they don't start from zero every time. Search is local (keywords + a small embedding model).
-- **Agents**: Claude Code sessions through the Agent SDK. Pick how much they can do without asking, approve stuff in the transcript, send messages while they work.
+- **Agents**: Claude Code sessions through the Agent SDK. Pick how much they can do without asking, approve stuff in the transcript, send messages while they work, attach files for them to look at. Tasks they spin off can go straight to a new agent with one click. Can give them a Chrome window to browse with, too.
 - **✨ Organize**: lets an agent clean up the board or docs so I don't have to.
 - **Source Control**: basically VS Code's git panel. It can write commit messages too.
 - **GitHub**: open PRs and issues, and can sync issues onto the board. Uses `gh`.

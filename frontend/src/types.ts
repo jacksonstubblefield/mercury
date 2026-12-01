@@ -1,4 +1,6 @@
 export type ProjectStatus = "active" | "paused" | "archived";
+/** "personal": something in the user's life, not a codebase. No git, Source Control or GitHub. */
+export type ProjectKind = "code" | "personal";
 export type TaskStatus = "backlog" | "todo" | "in_progress" | "review" | "done";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
@@ -10,6 +12,8 @@ export interface Project {
   /** Unique, 2-4 characters: the prefix of the project's task and doc ids (MER-12, MER-D3). */
   key: string;
   description: string;
+  kind: ProjectKind;
+  /** The repo agents work in; for a personal project, its folder (Mercury's own unless the user picked one). */
   repo_path: string | null;
   github_repo: string | null;
   status: ProjectStatus;
@@ -40,10 +44,16 @@ export interface Task {
   status: TaskStatus;
   priority: TaskPriority;
   position: number;
+  /** The task this is a subtask of (same project); null for a top-level task. Subtasks can have subtasks. */
+  parent_id: number | null;
   github_issue_number: number | null;
   github_url: string | null;
   /** Attached pictures (attachment names; load them from api.attachmentUrl(name)). A run started on the task gets copies. */
   images: string[];
+  /** When it moved to Done; null while it's anywhere else. */
+  done_at: string | null;
+  /** Done for longer than the archive_done_tasks_after_days setting, so the board tucks it away. */
+  archived: boolean;
   created_at: string;
   updated_at: string;
 }
@@ -408,4 +418,8 @@ export interface Preferences {
   agent_notifications: boolean;
   /** Where an agent conversation opens when selected (links to a specific message still go there). */
   session_open_scroll: SessionOpenScroll;
+  /** Days a task stays in Done before the board archives it. 0: never. */
+  archive_done_tasks_after_days: number;
+  /** Agent sessions get a Chrome browser (Playwright MCP). Only the user can change this. */
+  agent_browser: boolean;
 }

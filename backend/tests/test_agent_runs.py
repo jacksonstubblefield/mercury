@@ -280,6 +280,66 @@ def test_runs_get_mercury_task_tools(make_client, tmp_path):
     assert "PreToolUse" in opts.hooks  # Claude Code memory stays read-only
 
 
+def test_browser_is_off_by_default(make_client, tmp_path):
+    client = make_client(lambda opts: FakeClient(opts))
+    p, _ = _setup(client, tmp_path)
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    _wait_for(client, run["id"], {"succeeded"})
+
+    opts = FakeClient.instances[-1].options
+    assert set(opts.mcp_servers) == {"mercury"}
+    assert "mcp__browser__" not in opts.system_prompt["append"]
+
+
+def test_browser_setting_gives_runs_playwright_on_chrome(make_client, tmp_path, monkeypatch):
+    from mercury.services import browser_tools
+
+    monkeypatch.setattr(browser_tools, "available", lambda: True)
+    client = make_client(lambda opts: FakeClient(opts))
+    client.patch("/api/preferences", json={"agent_browser": True})
+    p, _ = _setup(client, tmp_path)
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    _wait_for(client, run["id"], {"succeeded"})
+
+    opts = FakeClient.instances[-1].options
+    server = opts.mcp_servers["browser"]
+    args = server["args"]
+    assert browser_tools.PACKAGE in args and args[args.index("--browser") + 1] == "chrome"
+    assert "--isolated" in args  # never the user's own Chrome profile
+    from mercury import config
+
+    assert args[args.index("--output-dir") + 1] == str(config.data_dir() / "browser")  # not the repo
+    assert "mcp__browser__" in opts.system_prompt["append"]
+    assert not any(t.startswith("mcp__browser__") for t in opts.allowed_tools)  # they go through the run's mode
+
+
+def test_browser_skipped_without_npx(make_client, tmp_path, monkeypatch):
+    from mercury.services import browser_tools
+
+    monkeypatch.setattr(browser_tools, "available", lambda: False)
+    client = make_client(lambda opts: FakeClient(opts))
+    client.patch("/api/preferences", json={"agent_browser": True})
+    p, _ = _setup(client, tmp_path)
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    _wait_for(client, run["id"], {"succeeded"})
+    assert set(FakeClient.instances[-1].options.mcp_servers) == {"mercury"}
+
+
+def test_browser_tools_follow_the_permission_mode():
+    from mercury.models import PermissionMode
+    from mercury.services.agent_runner import RunManager
+
+    allowed = RunManager._auto_allowed
+    for name in ("browser_navigate", "browser_snapshot", "browser_click"):
+        assert allowed(PermissionMode.acceptEdits, f"mcp__browser__{name}")
+        assert allowed(PermissionMode.bypassPermissions, f"mcp__browser__{name}")
+        assert not allowed(PermissionMode.default, f"mcp__browser__{name}")
+        assert not allowed(PermissionMode.plan, f"mcp__browser__{name}")
+    for name in ("browser_evaluate", "browser_run_code_unsafe", "browser_file_upload"):
+        assert not allowed(PermissionMode.acceptEdits, f"mcp__browser__{name}")
+        assert allowed(PermissionMode.bypassPermissions, f"mcp__browser__{name}")
+
+
 def test_delete_doc_needs_approval_unless_full_auto():
     from mercury.models import PermissionMode
     from mercury.services.agent_runner import RunManager
@@ -604,3 +664,35 @@ def test_switching_to_full_auto_leaves_a_question_open(make_client, tmp_path):
     _wait_for(client, run_id, {"succeeded"})
     assert isinstance(QuestionClient.decision, PermissionResultDeny)
     assert "without answering" in QuestionClient.decision.message
+
+
+class EditClient(FakeClient):
+    """Writes three files: one kept, one later deleted (as a shell `rm` would), one by relative path."""
+
+    paths: list[str] = []
+
+    async def receive_response(self):
+        yield SystemMessage(subtype="init", data={"session_id": "sess-1", "model": "claude-opus-5-5"})
+        tools = [ToolUseBlock(id=f"tu{i}", name="Write", input={"file_path": p, "content": "x"}) for i, p in enumerate(self.paths)]
+        tools.append(ToolUseBlock(id="tuB", name="Bash", input={"command": "ls"}))
+        yield AssistantMessage(content=tools, model="claude-opus-5-5")
+        yield ResultMessage(
+            subtype="success", duration_ms=1, duration_api_ms=1, is_error=False, num_turns=1, session_id="sess-1", result="ok"
+        )
+
+
+def test_edited_files_reports_which_still_exist(make_client, tmp_path):
+    kept, gone, outside = tmp_path / "kept.py", tmp_path / "gone.py", tmp_path.parent / f"{tmp_path.name}-outside.py"
+    kept.write_text("x")
+    EditClient.paths = [str(kept), str(gone), "rel.py", str(outside)]
+    (tmp_path / "rel.py").write_text("x")
+    client = make_client(lambda opts: EditClient(opts))
+    p, _ = _setup(client, tmp_path)
+    run_id = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()["id"]
+    _wait_for(client, run_id, {"succeeded"})
+
+    r = client.get("/api/edited-files", params={"run_id": [run_id]})
+    assert r.status_code == 200, r.text
+    assert r.json() == {str(kept): True, str(gone): False, "rel.py": True, str(outside): False}
+    assert client.get("/api/edited-files", params={"run_id": [run_id + 99]}).status_code == 404
+    assert client.get("/api/edited-files").json() == {}

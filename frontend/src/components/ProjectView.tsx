@@ -22,6 +22,8 @@ const TABS: { id: TabId; label: string }[] = [
 
 /** Scratch isn't a codebase: just its sessions, board and docs, with sessions first. */
 const SCRATCH_TABS: TabId[] = ["agents", "board", "docs"];
+/** Nor is a personal project. */
+const PERSONAL_TABS: TabId[] = ["overview", "board", "docs", "agents"];
 
 interface Props {
   project: Project;
@@ -31,7 +33,9 @@ interface Props {
 }
 
 export function ProjectView({ project, onChanged, openSession }: Props) {
-  const tabs = project.scratch ? SCRATCH_TABS.map((id) => TABS.find((t) => t.id === id)!) : TABS;
+  const personal = project.kind === "personal";
+  const only = project.scratch ? SCRATCH_TABS : personal ? PERSONAL_TABS : null;
+  const tabs = only ? only.map((id) => TABS.find((t) => t.id === id)!) : TABS;
   const [tab, setTab] = useState<TabId>(openSession || project.scratch ? "agents" : "overview");
   const [editing, setEditing] = useState(false);
   // A task handed to the Agents tab from the board ("Run agent").
@@ -68,8 +72,9 @@ export function ProjectView({ project, onChanged, openSession }: Props) {
         </h1>
         <div className="meta">
           {project.scratch && <span>Sessions that don't belong to a project</span>}
-          {project.repo_path ? <code>{project.repo_path}</code> : <span className="faint">No local repo set</span>}
-          {!project.scratch && project.github_repo && (
+          {personal && <span>Personal project</span>}
+          {!personal && (project.repo_path ? <code>{project.repo_path}</code> : <span className="faint">No local repo set</span>)}
+          {!project.scratch && !personal && project.github_repo && (
             <a href="#" onClick={(e) => (e.preventDefault(), openExternal(`https://github.com/${project.github_repo}`))}>
               github.com/{project.github_repo}
             </a>
@@ -96,6 +101,8 @@ export function ProjectView({ project, onChanged, openSession }: Props) {
             initialTask={agentTask}
             onConsumeInitialTask={() => setAgentTask(null)}
             focus={focus}
+            onRunAgent={runAgentOn}
+            onOpenRun={(id) => openRun(id, "open")}
             onChanged={onChanged}
           />
         )}

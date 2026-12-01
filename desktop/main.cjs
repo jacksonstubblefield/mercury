@@ -186,6 +186,16 @@ ipcMain.handle("mercury:pick-folder", async () => {
   return result.canceled ? null : result.filePaths[0];
 });
 
+// "Attach" in the agent composers: only the paths go back; nothing is read or copied.
+ipcMain.handle("mercury:pick-files", async () => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    title: "Attach files",
+    buttonLabel: "Attach",
+    properties: ["openFile", "multiSelections"],
+  });
+  return result.canceled ? [] : result.filePaths;
+});
+
 ipcMain.handle("mercury:open-external", async (_event, url) => {
   if (typeof url === "string" && /^https?:\/\//.test(url)) await shell.openExternal(url);
 });

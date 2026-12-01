@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
 import { ACTIVE_STATUSES as ACTIVE, groupSessions, runLabel, type Session } from "../sessions";
@@ -14,12 +14,15 @@ import type {
   StreamMessage,
   Task,
 } from "../types";
+import { TASK_COLUMNS } from "../types";
 import { BUILT_IN_DEFAULT_MODE, MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, BUILT_IN_DEFAULT_MODEL, modelInfo, modelLabel } from "../agentModels";
+import { AttachButton } from "./AttachButton";
 import { Markdown } from "./Markdown";
 import { ImageStrip, MessageImages, usePastedImages } from "./PastedImages";
 import { QUESTION_TOOL, QuestionCard } from "./QuestionCard";
 import { ChangesPanel, EditCard, FilesContext, type FileEdit, fileEditsFrom, isEditTool, pathKey } from "./SessionChanges";
+import { TaskModal } from "./TaskModal";
 
 function ModeSelect({
   value,
@@ -112,6 +115,11 @@ function errorText(e: unknown) {
   return e instanceof Error ? e.message : String(e);
 }
 
+/** The prompt a session on a task starts with. */
+function taskPrompt(projectKey: string, task: Task) {
+  return `Complete task ${taskRef(projectKey, task)}: ${task.title}`;
+}
+
 // ------------------------------------------------------------------------- sessions
 
 /** `fresh`: a session just started here, which follows its output rather than opening per the setting. */
@@ -133,10 +141,14 @@ interface Props {
   initialTask: Task | null;
   onConsumeInitialTask: () => void;
   focus: FocusRequest | null;
+  /** Open the New session form for a task (as "Run agent" on the board does). */
+  onRunAgent: (task: Task) => void;
+  /** Open the session containing a run. */
+  onOpenRun: (runId: number) => void;
   onChanged: () => void;
 }
 
-export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, onChanged }: Props) {
+export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, onRunAgent, onOpenRun, onChanged }: Props) {
   const runs = useLoader(() => api.runs(project.id), [project.id]);
   const tasks = useLoader(() => api.tasks(project.id), [project.id]);
   // Where a session opens. Sessions wait for it (it's a local read), so they don't open in one place and jump.
@@ -240,6 +252,21 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
     [tasks.data, project.key],
   );
 
+  // ---- tasks the agent created ("spun off"), shown as cards in the transcript
+  const [openTaskId, setOpenTaskId] = useState<number | null>(null);
+  const openTask = openTaskId === null ? undefined : tasks.data?.find((t) => t.id === openTaskId);
+  const spunOff: SpunOffTasks = {
+    projectKey: project.key,
+    byRef: tasks.data ? new Map(tasks.data.map((t) => [taskRef(project.key, t), t])) : null,
+    canRun: !!project.repo_path,
+    // Runs come newest first, so this is the newest session on the task.
+    sessionFor: (taskId) => runs.data?.find((r) => r.task_id === taskId && r.purpose === "work"),
+    open: (task) => setOpenTaskId(task.id),
+    // One press: the project's (else the app's) default model and permissions, and the user stays put.
+    run: async (task) => addRun(await api.startRun(project.id, { prompt: taskPrompt(project.key, task), task_id: task.id })),
+    openSession: onOpenRun,
+  };
+
   return (
     <div className="agents">
       <div className="agents-side">
@@ -279,6 +306,7 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
           }}
         />
       ) : current && prefsSettled ? (
+        <SpunOffContext.Provider value={spunOff}>
         <SessionView
           key={current.rootId}
           project={project}
@@ -297,8 +325,34 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
           }}
           onChanged={refresh}
         />
+        </SpunOffContext.Provider>
       ) : (
         <div className="run-view empty">Loading…</div>
+      )}
+
+      {openTask && (
+        <TaskModal
+          key={openTask.id}
+          task={openTask}
+          tasks={tasks.data ?? []}
+          projectKey={project.key}
+          canRunAgent={!!project.repo_path}
+          onClose={() => setOpenTaskId(null)}
+          onSaved={() => {
+            setOpenTaskId(null);
+            refresh();
+          }}
+          onTasksChanged={refresh}
+          onOpenTask={(t) => setOpenTaskId(t.id)}
+          onRunAgent={(t) => {
+            setOpenTaskId(null);
+            onRunAgent(t);
+          }}
+          onOpenRun={(runId) => {
+            setOpenTaskId(null);
+            onOpenRun(runId);
+          }}
+        />
       )}
     </div>
   );
@@ -387,11 +441,12 @@ function NewSession({
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const pasted = usePastedImages();
+  const promptBox = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     if (initialTask) {
       setTaskId(initialTask.id);
-      setPrompt(`Complete task ${taskRef(project.key, initialTask)}: ${initialTask.title}`);
+      setPrompt(taskPrompt(project.key, initialTask));
       onConsumeInitialTask();
     }
   }, [initialTask, onConsumeInitialTask, project.key]);
@@ -475,16 +530,23 @@ function NewSession({
         <p className="faint">
           {project.scratch
             ? `No project needed. Claude works in the scratch folder, ${project.repo_path}, which all scratch sessions share.`
-            : `Claude works directly in ${project.repo_path ?? "the project's repo"}.`}
+            : project.kind === "personal"
+              ? `A personal project. Claude can plan, research and keep the board and docs up to date, and keeps any files in ${project.repo_path}.`
+              : `Claude works directly in ${project.repo_path ?? "the project's repo"}.`}
         </p>
         {!project.repo_path && <p className="error-text">Set a local repo folder in project Settings first.</p>}
         <textarea
+          ref={promptBox}
           autoFocus
           rows={5}
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
           placeholder={`What should Claude do? e.g. “${
-            project.scratch ? "Write a script that renames my photos by date." : "Add a /health endpoint and a test for it."
+            project.scratch
+              ? "Write a script that renames my photos by date."
+              : project.kind === "personal"
+                ? "Break this down into tasks for the next few weeks."
+                : "Add a /health endpoint and a test for it."
           }” Paste or drop screenshots here too.`}
           onKeyDown={(e) => {
             if (isSendKey(e)) {
@@ -550,6 +612,7 @@ function NewSession({
         </p>
         {error && <p className="error-text">{error}</p>}
         <div className="row">
+          <AttachButton textarea={promptBox} onChange={setPrompt} />
           <span className="faint" style={{ fontSize: 12 }}>
             Enter to start · Shift+Enter for a new line · Paste screenshots
           </span>
@@ -737,120 +800,28 @@ function SessionView({
     if (scroller.current) scrollToTop(scroller.current.scrollHeight - scroller.current.clientHeight);
   }
 
-  // ---- composer
-  const [text, setText] = useState("");
-  const [nextMode, setNextMode] = useState<PermissionMode | null>(null);
-  const [nextModel, setNextModel] = useState<AgentModel | null>(null);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [sending, setSending] = useState(false);
-  const pasted = usePastedImages();
-  const addImages = pasted.add;
-  const composer = useRef<HTMLTextAreaElement>(null);
-  const shownMode = active ? latest.permission_mode : nextMode ?? latest.permission_mode;
-  // Runs from before models could be chosen have none recorded; they ran on Opus 5.5.
-  const sessionModel = latest.model ?? BUILT_IN_DEFAULT_MODEL;
-  const shownModel = active ? sessionModel : nextModel ?? sessionModel;
-  // While the agent works, messages are queued for it (organizer runs don't take any).
-  const canQueue = active && latest.purpose === "work";
-  const canSend = (active ? canQueue : !!resumeFrom) && (!!text.trim() || pasted.images.length > 0) && !sending;
-
-  function clearComposer(sent: string) {
-    setText((now) => (now === sent ? "" : now)); // keep anything typed while it was sending
-    pasted.clear();
+  // ---- composer: a component of its own, so typing doesn't re-render the transcript
+  const composerHandle = useRef<ComposerHandle | null>(null);
+  /** Put a message the agent never read back in the composer, to send again. */
+  const restore = useCallback((prompt: string, images: string[]) => composerHandle.current?.restore(prompt, images), []);
+  const followLatest = useCallback(() => {
     follow.current = { mode: "bottom" };
     applyFollow(); // a queued message may already be in the transcript
-  }
-
-  /** Queue the message for the working run. False if the run ended first, with `ended` updated to match. */
-  async function queue(): Promise<{ queued: true } | { queued: false; ended: AgentRun }> {
-    try {
-      await api.sendMessage(latest.id, text, pasted.payload);
-      return { queued: true };
-    } catch (e) {
-      if (!(e instanceof ApiError && e.status === 409)) throw e;
-      const ended = await api.run(latest.id);
-      if (ACTIVE.has(ended.status)) throw e;
-      onRun(ended);
-      return { queued: false, ended };
-    }
-  }
-
-  async function send() {
-    if (!canSend) return;
-    setActionError(null);
-    setSending(true);
-    try {
-      let from = resumeFrom;
-      if (active) {
-        const outcome = await queue();
-        if (outcome.queued) return clearComposer(text);
-        if (outcome.ended.session_id) from = outcome.ended; // too late to queue: send it as a follow-up
-      }
-      if (!from) throw new Error("This session never started, so it can't be continued.");
-      const run = await api.followUp(from.id, text, shownMode, pasted.payload, nextModel);
-      clearComposer(text);
-      onSent(run);
-    } catch (e) {
-      setActionError(errorText(e));
-    } finally {
-      setSending(false);
-    }
-  }
-
-  async function changeMode(mode: PermissionMode) {
-    if (!active) return setNextMode(mode);
-    setActionError(null);
-    try {
-      onRun(await api.setRunMode(latest.id, mode));
-    } catch (e) {
-      setActionError(errorText(e));
-    }
-  }
-
-  /** Put a message the agent never read back in the composer, to send again. */
-  const restore = useCallback(
-    async (prompt: string, images: string[]) => {
-      setActionError(null);
-      setText((now) => [now.trim(), prompt].filter(Boolean).join("\n\n"));
-      composer.current?.focus();
-      try {
-        const files = await Promise.all(
-          images.map(async (name) => {
-            const res = await fetch(api.attachmentUrl(name));
-            if (!res.ok) throw new Error(res.statusText);
-            const blob = await res.blob();
-            return new File([blob], name, { type: blob.type });
-          }),
-        );
-        await addImages(files);
-      } catch (e) {
-        setActionError(`Couldn't attach the message's pictures again: ${errorText(e)}`);
-      }
-    },
-    [addImages],
-  );
-
-  async function stop() {
-    setActionError(null);
-    try {
-      await api.cancelRun(latest.id);
-    } catch (e) {
-      setActionError(errorText(e));
-    }
-  }
+  }, [applyFollow]);
 
   // ---- the linked task: once a run has succeeded, the user can sign it off from here
   const [finishing, setFinishing] = useState(false);
+  const [taskError, setTaskError] = useState<string | null>(null);
   const canFinishTask = latest.status === "succeeded" && !!task && task.status !== "done";
 
   async function finishTask() {
     if (!task) return;
-    setActionError(null);
+    setTaskError(null);
     setFinishing(true);
     try {
       onTaskSaved(await api.updateTask(task.id, { status: "done" }));
     } catch (e) {
-      setActionError(`Couldn't move the task to Done: ${errorText(e)}`);
+      setTaskError(`Couldn't move the task to Done: ${errorText(e)}`);
     } finally {
       setFinishing(false);
     }
@@ -932,94 +903,16 @@ function SessionView({
         )}
       </div>
 
-      <div className="composer">
-        {actionError && <p className="error-text">{actionError}</p>}
-        {pasted.error && <p className="error-text">{pasted.error}</p>}
-        {!active && !resumeFrom && (
-          <p className="faint" style={{ fontSize: 12 }}>
-            This session never started, so it can't be continued. Start a new session instead.
-          </p>
-        )}
-        <textarea
-          ref={composer}
-          rows={2}
-          value={text}
-          onChange={(e) => setText(e.target.value)}
-          disabled={!active && !resumeFrom}
-          placeholder={
-            canQueue ? "Queue another message…" : active ? "Claude is working… you can type your next message." : "Reply to Claude…"
-          }
-          onKeyDown={(e) => {
-            if (isSendKey(e)) {
-              e.preventDefault();
-              void send();
-            }
-          }}
-          {...pasted.handlers}
-        />
-        <ImageStrip images={pasted.images} onRemove={pasted.remove} />
-        <div className="row composer-row">
-          <ModelSelect
-            className="small"
-            value={shownModel}
-            onChange={setNextModel}
-            disabled={active}
-            title={
-              active
-                ? "You can switch models for your next message once this turn finishes."
-                : `${modelInfo(shownModel)?.hint ?? ""} Applies from your next message on.`.trim()
-            }
-          />
-          <ModeSelect
-            className="small"
-            value={shownMode}
-            onChange={(m) => void changeMode(m)}
-            title={
-              active
-                ? "Change permissions for the current turn. Pending approvals the new mode allows are approved automatically."
-                : modeInfo(shownMode)?.hint
-            }
-          />
-          {latest.status === "waiting_approval" ? (
-            <span className="composer-status faint">
-              <a href="#" onClick={(e) => (e.preventDefault(), scrollToLatest())}>
-                Waiting for you ↓
-              </a>
-            </span>
-          ) : active ? (
-            <span
-              className="composer-status faint"
-              title={canQueue ? "Claude reads queued messages as soon as it can, without stopping what it's doing." : undefined}
-            >
-              Working…
-            </span>
-          ) : (
-            <span
-              className="composer-status composer-hint faint"
-              title="Enter to send · Shift+Enter for a new line · Paste screenshots"
-            >
-              Enter to send · Shift+Enter for a new line · Paste screenshots
-            </span>
-          )}
-          <div className="composer-actions">
-            {active && (
-              <button className="btn small danger" onClick={() => void stop()}>
-                ■ Stop
-              </button>
-            )}
-            {(!active || canQueue) && (
-              <button
-                className="btn primary small"
-                disabled={!canSend}
-                onClick={() => void send()}
-                title={active ? "Claude reads it as soon as it can, without stopping what it's doing" : undefined}
-              >
-                {active ? "Queue" : "Send"}
-              </button>
-            )}
-          </div>
-        </div>
-      </div>
+      <Composer
+        handle={composerHandle}
+        latest={latest}
+        resumeFrom={resumeFrom}
+        notice={taskError}
+        onRun={onRun}
+        onSent={onSent}
+        onCleared={followLatest}
+        onJumpToLatest={scrollToLatest}
+      />
     </div>
     {panelOpen && (
       <ChangesPanel
@@ -1033,6 +926,233 @@ function SessionView({
     )}
     </div>
     </FilesContext.Provider>
+  );
+}
+
+// ------------------------------------------------------------------------- composer
+
+interface ComposerHandle {
+  restore: (prompt: string, images: string[]) => void;
+}
+
+/**
+ * The message box under a session. The draft lives here, not in SessionView: there, every
+ * keypress re-rendered the whole transcript and typing lagged behind in long sessions.
+ */
+function Composer({
+  handle,
+  latest,
+  resumeFrom,
+  notice,
+  onRun,
+  onSent,
+  onCleared,
+  onJumpToLatest,
+}: {
+  handle: React.MutableRefObject<ComposerHandle | null>;
+  latest: AgentRun;
+  /** The newest run with a Claude session to continue from. */
+  resumeFrom?: AgentRun;
+  /** An error from outside the composer (e.g. finishing the task), shown above it. */
+  notice: string | null;
+  onRun: (run: AgentRun) => void;
+  onSent: (run: AgentRun) => void;
+  /** After a message is sent or queued. */
+  onCleared: () => void;
+  onJumpToLatest: () => void;
+}) {
+  const active = ACTIVE.has(latest.status);
+  const [text, setText] = useState("");
+  const [nextMode, setNextMode] = useState<PermissionMode | null>(null);
+  const [nextModel, setNextModel] = useState<AgentModel | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [sending, setSending] = useState(false);
+  const pasted = usePastedImages();
+  const addImages = pasted.add;
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const shownMode = active ? latest.permission_mode : nextMode ?? latest.permission_mode;
+  // Runs from before models could be chosen have none recorded; they ran on Opus 5.5.
+  const sessionModel = latest.model ?? BUILT_IN_DEFAULT_MODEL;
+  const shownModel = active ? sessionModel : nextModel ?? sessionModel;
+  // While the agent works, messages are queued for it (organizer runs don't take any).
+  const canQueue = active && latest.purpose === "work";
+  const canSend = (active ? canQueue : !!resumeFrom) && (!!text.trim() || pasted.images.length > 0) && !sending;
+
+  function clearComposer(sent: string) {
+    setText((now) => (now === sent ? "" : now)); // keep anything typed while it was sending
+    pasted.clear();
+    onCleared();
+  }
+
+  /** Queue the message for the working run. False if the run ended first, with `ended` updated to match. */
+  async function queue(): Promise<{ queued: true } | { queued: false; ended: AgentRun }> {
+    try {
+      await api.sendMessage(latest.id, text, pasted.payload);
+      return { queued: true };
+    } catch (e) {
+      if (!(e instanceof ApiError && e.status === 409)) throw e;
+      const ended = await api.run(latest.id);
+      if (ACTIVE.has(ended.status)) throw e;
+      onRun(ended);
+      return { queued: false, ended };
+    }
+  }
+
+  async function send() {
+    if (!canSend) return;
+    setActionError(null);
+    setSending(true);
+    try {
+      let from = resumeFrom;
+      if (active) {
+        const outcome = await queue();
+        if (outcome.queued) return clearComposer(text);
+        if (outcome.ended.session_id) from = outcome.ended; // too late to queue: send it as a follow-up
+      }
+      if (!from) throw new Error("This session never started, so it can't be continued.");
+      const run = await api.followUp(from.id, text, shownMode, pasted.payload, nextModel);
+      clearComposer(text);
+      onSent(run);
+    } catch (e) {
+      setActionError(errorText(e));
+    } finally {
+      setSending(false);
+    }
+  }
+
+  async function changeMode(mode: PermissionMode) {
+    if (!active) return setNextMode(mode);
+    setActionError(null);
+    try {
+      onRun(await api.setRunMode(latest.id, mode));
+    } catch (e) {
+      setActionError(errorText(e));
+    }
+  }
+
+  const restore = useCallback(
+    async (prompt: string, images: string[]) => {
+      setActionError(null);
+      setText((now) => [now.trim(), prompt].filter(Boolean).join("\n\n"));
+      composer.current?.focus();
+      try {
+        const files = await Promise.all(
+          images.map(async (name) => {
+            const res = await fetch(api.attachmentUrl(name));
+            if (!res.ok) throw new Error(res.statusText);
+            const blob = await res.blob();
+            return new File([blob], name, { type: blob.type });
+          }),
+        );
+        await addImages(files);
+      } catch (e) {
+        setActionError(`Couldn't attach the message's pictures again: ${errorText(e)}`);
+      }
+    },
+    [addImages],
+  );
+  handle.current = { restore };
+
+  async function stop() {
+    setActionError(null);
+    try {
+      await api.cancelRun(latest.id);
+    } catch (e) {
+      setActionError(errorText(e));
+    }
+  }
+
+  return (
+    <div className="composer">
+      {notice && <p className="error-text">{notice}</p>}
+      {actionError && <p className="error-text">{actionError}</p>}
+      {pasted.error && <p className="error-text">{pasted.error}</p>}
+      {!active && !resumeFrom && (
+        <p className="faint" style={{ fontSize: 12 }}>
+          This session never started, so it can't be continued. Start a new session instead.
+        </p>
+      )}
+      <textarea
+        ref={composer}
+        rows={2}
+        value={text}
+        onChange={(e) => setText(e.target.value)}
+        disabled={!active && !resumeFrom}
+        placeholder={
+          canQueue ? "Queue another message…" : active ? "Claude is working… you can type your next message." : "Reply to Claude…"
+        }
+        onKeyDown={(e) => {
+          if (isSendKey(e)) {
+            e.preventDefault();
+            void send();
+          }
+        }}
+        {...pasted.handlers}
+      />
+      <ImageStrip images={pasted.images} onRemove={pasted.remove} />
+      <div className="row composer-row">
+        <ModelSelect
+          className="small"
+          value={shownModel}
+          onChange={setNextModel}
+          disabled={active}
+          title={
+            active
+              ? "You can switch models for your next message once this turn finishes."
+              : `${modelInfo(shownModel)?.hint ?? ""} Applies from your next message on.`.trim()
+          }
+        />
+        <ModeSelect
+          className="small"
+          value={shownMode}
+          onChange={(m) => void changeMode(m)}
+          title={
+            active
+              ? "Change permissions for the current turn. Pending approvals the new mode allows are approved automatically."
+              : modeInfo(shownMode)?.hint
+          }
+        />
+        {latest.status === "waiting_approval" ? (
+          <span className="composer-status faint">
+            <a href="#" onClick={(e) => (e.preventDefault(), onJumpToLatest())}>
+              Waiting for you ↓
+            </a>
+          </span>
+        ) : active ? (
+          <span
+            className="composer-status faint"
+            title={canQueue ? "Claude reads queued messages as soon as it can, without stopping what it's doing." : undefined}
+          >
+            Working…
+          </span>
+        ) : (
+          <span
+            className="composer-status composer-hint faint"
+            title="Enter to send · Shift+Enter for a new line · Paste screenshots"
+          >
+            Enter to send · Shift+Enter for a new line · Paste screenshots
+          </span>
+        )}
+        <div className="composer-actions">
+          <AttachButton textarea={composer} onChange={setText} className="small" disabled={!active && !resumeFrom} />
+          {active && (
+            <button className="btn small danger" onClick={() => void stop()}>
+              ■ Stop
+            </button>
+          )}
+          {(!active || canQueue) && (
+            <button
+              className="btn primary small"
+              disabled={!canSend}
+              onClick={() => void send()}
+              title={active ? "Claude reads it as soon as it can, without stopping what it's doing" : undefined}
+            >
+              {active ? "Queue" : "Send"}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
@@ -1267,6 +1387,7 @@ function EventItem({
       if (p.name === QUESTION_TOOL) return null;
       const result = results.get(p.id);
       if (isEditTool(p.name)) return <EditCard name={p.name} input={p.input} result={result} />;
+      if (p.name === CREATE_TASK_TOOL && result && !result.is_error) return <CreatedTaskCard input={p.input} result={result} />;
       return (
         <details className="ev-tool">
           <summary>
@@ -1364,6 +1485,117 @@ function EventItem({
   }
 }
 
+// ------------------------------------------------------------------------- tasks the agent created
+
+/** What a "Created task" card needs from the Agents tab. */
+interface SpunOffTasks {
+  projectKey: string;
+  /** The project's tasks by ref (MER-12); null until they've loaded. */
+  byRef: Map<string, Task> | null;
+  canRun: boolean;
+  /** The newest session started on a task, if any. */
+  sessionFor: (taskId: number) => AgentRun | undefined;
+  open: (task: Task) => void;
+  /** Start a session on the task right away, with the default model and permissions. */
+  run: (task: Task) => Promise<void>;
+  openSession: (runId: number) => void;
+}
+
+const SpunOffContext = createContext<SpunOffTasks | null>(null);
+
+/** The task create_task made, from its result: JSON with the task's ref as "id". */
+function createdTaskOf(content: unknown): { id: string; title?: string } | null {
+  if (typeof content !== "string") return null;
+  try {
+    const data = JSON.parse(content);
+    if (data && typeof data.id === "string") return data;
+  } catch {
+    /* truncated or not JSON: look for the ref instead */
+  }
+  const m = /"id":\s*"([^"]+)"/.exec(content);
+  return m ? { id: m[1] } : null;
+}
+
+/**
+ * A task the agent created, in place of the tool call: open it, or start an agent on it with one press.
+ * It shows the task as it is on the board now, so later renames and status changes show here too.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function CreatedTaskCard({ input, result }: { input: Record<string, any>; result: Record<string, any> }) {
+  const ctx = useContext(SpunOffContext);
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const created = createdTaskOf(result.content);
+  const ref = created?.id ?? "";
+  const task = created ? ctx?.byRef?.get(created.id) : undefined;
+  const title = task?.title ?? created?.title ?? input?.title ?? "";
+  const session = task ? ctx?.sessionFor(task.id) : undefined;
+  const gone = !!ctx?.byRef && !task;
+
+  async function run() {
+    if (!ctx || !task) return;
+    setError(null);
+    setStarting(true);
+    try {
+      await ctx.run(task);
+    } catch (e) {
+      setError(`Couldn't start a session: ${errorText(e)}`);
+    } finally {
+      setStarting(false);
+    }
+  }
+
+  return (
+    <div className="ev-task">
+      <div className="ev-task-title">
+        <span className="faint">Created task</span> {ref && <b>{ref}</b>} {title}
+      </div>
+      <div className="ev-task-row">
+        {task && <span className={`prio ${task.priority}`}>{task.priority}</span>}
+        {task && <span className="faint">{TASK_COLUMNS.find((c) => c.status === task.status)?.label}</span>}
+        {gone && <span className="faint">No longer on the board</span>}
+        {session && (
+          <span className={`status ${session.status}`} title="The newest session on this task">
+            {session.status.replace("_", " ")}
+          </span>
+        )}
+        <span className="spacer" />
+        {ctx && task && (
+          <>
+            <button className="btn small" onClick={() => ctx.open(task)} title={`Open ${ref}`}>
+              Open
+            </button>
+            {/* Same spot and look as Run agent, which turns into this once a session has started. */}
+            {session ? (
+              <button
+                className="btn primary small"
+                onClick={() => ctx.openSession(session.id)}
+                title={`Switch to the session on ${ref}`}
+              >
+                View task session →
+              </button>
+            ) : (
+              ctx.canRun &&
+              task.status !== "done" && (
+                <button
+                  className="btn primary small"
+                  disabled={starting}
+                  onClick={() => void run()}
+                  title={`Start a session on ${ref} with your default model and permissions. You stay in this one.`}
+                >
+                  {starting ? "Starting…" : "▶ Run agent"}
+                </button>
+              )
+            )}
+          </>
+        )}
+      </div>
+      {error && <p className="error-text">{error}</p>}
+    </div>
+  );
+}
+
+const CREATE_TASK_TOOL = "mcp__mercury__create_task";
 const MERCURY_TOOL_PREFIX = "mcp__mercury__";
 const TASK_TOOL_LABELS: Record<string, string> = {
   list_tasks: "List tasks",

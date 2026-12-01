@@ -25,6 +25,14 @@ class ProjectStatus(str, Enum):
     archived = "archived"
 
 
+class ProjectKind(str, Enum):
+    """A coding project has a repo (git, GitHub, Source Control). A personal one is about something in the
+    user's life: just a board, docs and agent sessions, in a folder Mercury keeps for it (services/personal.py)."""
+
+    code = "code"
+    personal = "personal"
+
+
 class TaskStatus(str, Enum):
     backlog = "backlog"
     todo = "todo"
@@ -84,7 +92,8 @@ class AgentModel(str, Enum):
 class ProjectBase(SQLModel):
     name: str
     description: str = ""
-    repo_path: Optional[str] = None  # local checkout the agent works in
+    kind: ProjectKind = ProjectKind.code
+    repo_path: Optional[str] = None  # local checkout the agent works in (a personal project's folder)
     github_repo: Optional[str] = None  # "owner/name"
     status: ProjectStatus = ProjectStatus.active
     color: str = "#7c8cff"
@@ -117,6 +126,7 @@ class ProjectUpdate(SQLModel):
     name: Optional[str] = None
     key: Optional[str] = None
     description: Optional[str] = None
+    kind: Optional[ProjectKind] = None
     repo_path: Optional[str] = None
     github_repo: Optional[str] = None
     status: Optional[ProjectStatus] = None
@@ -144,6 +154,9 @@ class TaskBase(SQLModel):
     status: TaskStatus = TaskStatus.todo
     priority: TaskPriority = TaskPriority.medium
     position: float = 0
+    # The task this one is a subtask of (same project). Subtasks can have subtasks; services/task_tree.py
+    # keeps the tree free of loops and lifts a deleted task's subtasks up a level.
+    parent_id: Optional[int] = Field(default=None, foreign_key="task.id", index=True, ondelete="SET NULL")
 
 
 class Task(TaskBase, table=True):
@@ -156,8 +169,24 @@ class Task(TaskBase, table=True):
     # Pictures attached to the task (attachment names, see services/attachments.py). A run started on the
     # task gets its own copies, sent with its first message.
     images: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
+    # When it moved to Done; None while it's anywhere else. Kept by services/task_archive.py.
+    done_at: Optional[datetime] = None
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
+
+
+class TaskRead(TaskBase):
+    id: int
+    project_id: int
+    number: int
+    github_issue_number: Optional[int]
+    github_url: Optional[str]
+    images: list[str]
+    done_at: Optional[datetime]
+    # Done for longer than Preferences.archive_done_tasks_after_days, so the board tucks it away.
+    archived: bool
+    created_at: datetime
+    updated_at: datetime
 
 
 class TaskCreate(TaskBase):
@@ -170,6 +199,7 @@ class TaskUpdate(SQLModel):
     status: Optional[TaskStatus] = None
     priority: Optional[TaskPriority] = None
     position: Optional[float] = None
+    parent_id: Optional[int] = None  # null makes it a top-level task again
     # The task's pictures to keep, in order (names from Task.images); ones left out are deleted.
     images: Optional[list[str]] = None
     add_images: list[str] = []  # new pictures, base64 as in TaskCreate, appended after the kept ones
@@ -619,4 +649,16 @@ class Preferences(SQLModel):
         default=SessionOpenScroll.last_message,
         description="Where an agent conversation opens when the user selects it: at the top, at the user's most "
         "recent message (last_message), or at the bottom. Links to a specific message still go to that message.",
+    )
+    archive_done_tasks_after_days: int = Field(
+        default=7,
+        ge=0,
+        le=3650,
+        description="Days a task stays in the board's Done column before it's archived (hidden behind the column's "
+        "'Show archived' button; nothing is deleted). 0 never archives.",
+    )
+    agent_browser: bool = Field(
+        default=False,
+        description="Give agent sessions a web browser: Playwright driving the user's installed Google Chrome with "
+        "a fresh, empty profile. Applies from the next message. Needs Node.js (npx).",
     )

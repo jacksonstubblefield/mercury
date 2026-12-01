@@ -9,6 +9,7 @@ from sqlmodel import Session, SQLModel, create_engine
 
 from . import config
 from .services import refs as _refs  # noqa: F401  (registers the hook that numbers new tasks and docs)
+from .services import task_archive  # also registers the hook that sets Task.done_at
 
 _engine = None
 
@@ -49,6 +50,7 @@ def init_db() -> None:
     SQLModel.metadata.create_all(engine)
     with engine.begin() as conn:
         refs.backfill(conn)  # project keys and per-project task/doc numbers for rows from before them
+        task_archive.backfill(conn)
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_project_key ON project (key)"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_task_project_number ON task (project_id, number)"))
         conn.execute(text("CREATE UNIQUE INDEX IF NOT EXISTS ux_doc_project_number ON doc (project_id, number)"))
@@ -91,6 +93,10 @@ _ADDED_COLUMNS = [
     ("doc", "number", "INTEGER"),
     ("task", "images", "JSON NOT NULL DEFAULT '[]'"),
     ("project", "scratch", "BOOLEAN NOT NULL DEFAULT 0"),
+    ("project", "kind", "VARCHAR(8) NOT NULL DEFAULT 'code'"),
+    # Filled in by task_archive.backfill (init_db).
+    ("task", "done_at", "DATETIME"),
+    ("task", "parent_id", "INTEGER REFERENCES task (id) ON DELETE SET NULL"),
 ]
 
 
@@ -118,6 +124,8 @@ def _migrate(engine) -> None:
         if "doc" in tables:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_doc_source_key ON doc (source_key)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_doc_collection_id ON doc (collection_id)"))
+        if "task" in tables:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_task_parent_id ON task (parent_id)"))
         if "docsection" in tables:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_docsection_embed_hash ON docsection (embed_hash)"))
 

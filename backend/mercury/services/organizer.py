@@ -60,7 +60,8 @@ and easy to scan, without losing anything the user wrote and without changing wh
 
 Work through it like this:
 1. Read the whole board: {t}list_tasks with include_done=true and full=true. Done tasks are context only (to \
-spot work that's already finished); leave them alone.
+spot work that's already finished); leave them alone. Tasks can have subtasks: each shows its "parent" and how many \
+"subtasks" it has.
 2. Consolidate. When two or more open tasks describe the same work, or one is plainly a part of another small \
 change, fold them together with {t}merge_tasks, keeping the clearest or furthest-along one. Don't merge distinct \
 pieces of work just because they touch the same area.
@@ -68,8 +69,11 @@ pieces of work just because they touch the same area.
 messy descriptions into clear Markdown: the context, what to do, and acceptance criteria if the user gave any. \
 Keep every detail, file path, link, number and decision. Never invent requirements or scope.
 4. Split. When one task bundles several independent pieces of work, create a task for each piece \
-({t}create_task, same status and priority) and narrow the original to what's left.
-5. Order. In the backlog and todo columns, use {t}reorder_tasks to put urgent and high-priority tasks first, then \
+({t}create_task, same status and priority) and narrow the original to what's left. When the pieces are parts of \
+one larger goal, make them subtasks of the original (parent_id) so they stay connected.
+5. Group. When open tasks are plainly parts of another task already on the board, nest them under it with \
+{t}update_task parent_id. Don't invent new parent tasks, and don't undo nesting the user set up.
+6. Order. In the backlog and todo columns, use {t}reorder_tasks to put urgent and high-priority tasks first, then \
 tasks that others depend on before the tasks that need them, then the rest in their current order.
 
 Boundaries:
@@ -82,7 +86,7 @@ duplicate into one of them.
 {repo}
 - If the board is already tidy, change nothing and say so.
 
-Finish with a short summary in Markdown: what you merged (e.g. "{k}-4 + {k}-9 → {k}-4"), split, retitled and reordered, \
+Finish with a short summary in Markdown: what you merged (e.g. "{k}-4 + {k}-9 → {k}-4"), split, nested, retitled and reordered, \
 then anything the user should decide (tasks that look done, obsolete or unclear). No preamble."""
 
 _DOCS = """\

@@ -3,7 +3,7 @@ import { api } from "../api";
 import { MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, modelInfo } from "../agentModels";
 import { PROJECT_KEY_RE } from "../refs";
-import type { AgentModel, PermissionMode, Preferences, Project, ProjectStatus } from "../types";
+import type { AgentModel, PermissionMode, Preferences, Project, ProjectKind, ProjectStatus } from "../types";
 
 const COLORS = ["#7c8cff", "#4fd18b", "#f0b44c", "#ff6b6b", "#4cc9f0", "#c77dff", "#ff9f68", "#9aa1b2"];
 
@@ -22,6 +22,8 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
   const [suggestedKey, setSuggestedKey] = useState("");
   const keyValid = key === "" ? !project : PROJECT_KEY_RE.test(key);
   const [description, setDescription] = useState(project?.description ?? "");
+  const [kind, setKind] = useState<ProjectKind>(project?.kind ?? "code");
+  const personal = kind === "personal";
   const [repoPath, setRepoPath] = useState(project?.repo_path ?? "");
   const [githubRepo, setGithubRepo] = useState(project?.github_repo ?? "");
   const [status, setStatus] = useState<ProjectStatus>(project?.status ?? "active");
@@ -76,8 +78,9 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
     const body = {
       name: name.trim(),
       description,
+      kind,
       repo_path: repoPath.trim() || null,
-      github_repo: githubRepo.trim() || null,
+      github_repo: personal ? (project?.github_repo ?? null) : githubRepo.trim() || null,
       status,
       color,
       default_permission_mode: mode,
@@ -104,6 +107,21 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
       <div className="modal">
         <h2>{scratch ? "Scratch settings" : project ? "Project settings" : "New project"}</h2>
 
+        {!scratch && (
+          <div className="seg" style={{ padding: "0 0 4px" }}>
+            {(["code", "personal"] as const).map((k) => (
+              <button
+                key={k}
+                className={kind === k ? "active" : ""}
+                onClick={() => setKind(k)}
+                title={k === "code" ? "A codebase: git, Source Control and GitHub" : "Something in your life: just a board, docs and agents"}
+              >
+                {k === "code" ? "Coding" : "Personal"}
+              </button>
+            ))}
+          </div>
+        )}
+
         <div className="row" style={{ alignItems: "flex-start" }}>
           <div style={{ flex: 1 }}>
             <label>Name</label>
@@ -113,7 +131,7 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
               title={scratch ? "Scratch is built in, so its name is fixed." : undefined}
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="Mercury"
+              placeholder={personal ? "Kitchen remodel" : "Mercury"}
             />
           </div>
           <div style={{ width: 110 }}>
@@ -144,12 +162,20 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
         <label>Description</label>
         <textarea value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What is this project? (Markdown)" />
 
-        <label>{scratch ? "Scratch folder" : "Local repository folder"} — where agents do their work</label>
+        <label>
+          {scratch ? "Scratch folder" : personal ? "Folder (optional)" : "Local repository folder"} — where agents do their work
+        </label>
         <div className="row">
           <input
             value={repoPath}
             onChange={(e) => setRepoPath(e.target.value)}
-            placeholder={scratch ? "Leave blank for Mercury's own scratch folder" : "C:\\src\\my-project"}
+            placeholder={
+              scratch
+                ? "Leave blank for Mercury's own scratch folder"
+                : personal
+                  ? "Leave blank for a folder Mercury keeps for this project"
+                  : "C:\\src\\my-project"
+            }
           />
           {window.mercury && (
             <button className="btn" onClick={pickFolder}>
@@ -163,7 +189,7 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
           </p>
         )}
 
-        {!scratch && (
+        {!scratch && !personal && (
           <>
             <label>GitHub repository (owner/name) — detected from the git remote if left blank</label>
             <input value={githubRepo} onChange={(e) => setGithubRepo(e.target.value)} placeholder="octocat/hello-world" />

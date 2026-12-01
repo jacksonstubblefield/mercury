@@ -47,13 +47,14 @@ from ..models import (
     AgentRun,
     PermissionMode,
     Project,
+    ProjectKind,
     RunPurpose,
     RunStatus,
     Task,
     TaskStatus,
     utcnow,
 )
-from . import attachments, claude_usage, organizer, refs, scratch
+from . import attachments, browser_tools, claude_usage, organizer, personal, preferences, refs, scratch
 from .agent_memory import docs_instructions, memory_hooks, scratch_docs_instructions
 from .mercury_tools import ORGANIZER_TASK_TOOLS, SETTINGS_TOOLS
 from .mercury_tools import PREAPPROVED_TOOL_NAMES as MERCURY_TOOLS
@@ -232,7 +233,24 @@ async def _turn(client: Any, start_within: float | None) -> AsyncIterator[Any]:
         yield message
 
 
-def build_system_append(project: Project, task: Task | None) -> str:
+def task_family(task: Task | None) -> tuple[Task | None, list[Task]]:
+    """The task's parent and its direct subtasks (board order), for the run's instructions."""
+    if task is None or task.id is None:
+        return None, []
+    with Session(get_engine()) as s:
+        parent = s.get(Task, task.parent_id) if task.parent_id else None
+        subtasks = s.exec(select(Task).where(Task.parent_id == task.id).order_by(Task.position, Task.id)).all()
+        s.expunge_all()
+    return parent, list(subtasks)
+
+
+def build_system_append(
+    project: Project,
+    task: Task | None,
+    parent: Task | None = None,
+    subtasks: list[Task] | None = None,
+    browser: bool = False,
+) -> str:
     lines = [
         "You are running inside Mercury, the user's project manager and coding workspace.",
         f"Project: {project.name}",
@@ -244,6 +262,13 @@ def build_system_append(project: Project, task: Task | None) -> str:
             "scratch sessions share it, so don't change or delete files this session didn't create unless the user "
             "asks. The board and docs described below are Scratch's own."
         )
+    elif project.kind == ProjectKind.personal:
+        lines.append(
+            "This is a personal project, not a software project: something in the user's life that they keep track "
+            "of here with the board and docs. Most of the work is planning, research, writing and keeping the board "
+            f"and docs up to date. Your working folder ({project.repo_path}) is where this project's files live, "
+            "not a codebase."
+        )
     if project.description:
         lines.append(f"Project description: {project.description}")
     if project.github_repo:
@@ -252,6 +277,15 @@ def build_system_append(project: Project, task: Task | None) -> str:
         lines.append(f"You are working on task {refs.task_ref(project.key, task.number)}: {task.title}")
         if task.description:
             lines.append(f"Task details:\n{task.description}")
+        if parent is not None:
+            lines.append(f"It is a subtask of {refs.task_ref(project.key, parent.number)}: {parent.title}")
+        if subtasks:
+            listed = "\n".join(
+                f"- {refs.task_ref(project.key, t.number)} [{t.status.value}]: {t.title}" for t in subtasks
+            )
+            lines.append(
+                f"It has subtasks (list_tasks shows their details; finish or update them as you go):\n{listed}"
+            )
         if task.images:
             n = len(task.images)
             lines.append(
@@ -264,6 +298,9 @@ def build_system_append(project: Project, task: Task | None) -> str:
         "You can read and manage this project's tasks on the Mercury board with the "
         f"mcp__{MERCURY_SERVER}__list_tasks, create_task and update_task tools (view_task_images shows a task's pictures). When the user asks you to plan, "
         "break down or record work, create the tasks directly rather than giving them a list to paste. "
+        "Keep related work connected: when you break work into parts, or record follow-up work that belongs to an "
+        "existing task (such as the one you're working on), create it as a subtask with parent_id; subtasks can "
+        "have subtasks. Leave unrelated work top-level. "
         "When you finish a task's work and have verified it, mark it done with update_task."
     )
     if task is not None:
@@ -283,6 +320,8 @@ def build_system_append(project: Project, task: Task | None) -> str:
         "update_theme and delete_theme (system themes can't be changed), and switch theme, colors, fonts or "
         "corners with set_appearance."
     )
+    if browser:
+        lines.append(browser_tools.instructions())
     if project.id is not None:
         docs = scratch_docs_instructions if project.scratch else docs_instructions
         lines.append("\n" + docs(project.id))
@@ -455,6 +494,8 @@ class RunManager:
             return False  # only the user can answer, whatever the mode
         if tool_name in MERCURY_TOOLS:
             return True
+        if mode == PermissionMode.acceptEdits and tool_name in browser_tools.AUTO_TOOLS:
+            return True  # looking and clicking around in the browser; JS, uploads and the like still ask
         return mode == PermissionMode.bypassPermissions or (mode == PermissionMode.acceptEdits and tool_name in EDIT_TOOLS)
 
     # ------------------------------------------------------------------ pub/sub
@@ -584,9 +625,21 @@ class RunManager:
         mercury_tools = MERCURY_TOOLS if organize_board else MERCURY_TOOLS - ORGANIZER_TASK_TOOLS
         if run.purpose != RunPurpose.work:
             mercury_tools -= SETTINGS_TOOLS  # organizers tidy the board or docs, nothing else
+        mcp_servers: dict[str, Any] = {
+            MERCURY_SERVER: build_mercury_server(
+                project.id, organize_board=organize_board, settings=run.purpose == RunPurpose.work
+            )
+        }
         if run.purpose == RunPurpose.work:
             cwd: str = project.repo_path  # type: ignore[assignment]  (checked in _execute)
-            system_prompt: Any = {"type": "preset", "preset": "claude_code", "append": build_system_append(project, task)}
+            browser = preferences.load().agent_browser
+            if browser and not browser_tools.available():
+                log.warning("the agent browser is on but npx isn't on PATH, so run %s gets no browser", run.id)
+                browser = False
+            if browser:
+                mcp_servers[browser_tools.SERVER_NAME] = browser_tools.server_config()
+            append = build_system_append(project, task, *task_family(task), browser=browser)
+            system_prompt: Any = {"type": "preset", "preset": "claude_code", "append": append}
             allowed = sorted(mercury_tools)
         else:
             # Organizer runs only read the repo (if any); without one they need just an empty folder to run in.
@@ -605,11 +658,7 @@ class RunManager:
             resume=resume,
             max_budget_usd=run.max_budget_usd,
             can_use_tool=can_use_tool,
-            mcp_servers={
-                MERCURY_SERVER: build_mercury_server(
-                    project.id, organize_board=organize_board, settings=run.purpose == RunPurpose.work
-                )
-            },
+            mcp_servers=mcp_servers,
             allowed_tools=allowed,
             hooks=memory_hooks(),  # Claude Code memory is read-only in Mercury runs
             **options,
@@ -636,6 +685,7 @@ class RunManager:
             if run.purpose == RunPurpose.work and not project.repo_path:
                 raise RuntimeError("This project has no local repository folder. Set one in project settings.")
             scratch.prepare_folder(project)
+            personal.prepare_folder(project)
             options = self._build_options(run, project, task, resume)
             client = self.client_factory(options)
             self._clients[run_id] = client

@@ -11,13 +11,14 @@ from ..models import (
     AgentRun,
     Project,
     ProjectCreate,
+    ProjectKind,
     ProjectRead,
     ProjectUpdate,
     Task,
     TaskStatus,
     utcnow,
 )
-from ..services import attachments, gitinfo, refs, scratch
+from ..services import attachments, gitinfo, personal, refs, scratch
 from .deps import SessionDep, get_project_or_404
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -36,7 +37,7 @@ def _to_read(session, project: Project) -> ProjectRead:
 
 
 def _detect_github_repo(project: Project) -> None:
-    if project.repo_path and not project.github_repo:
+    if project.kind == ProjectKind.code and project.repo_path and not project.github_repo:
         try:
             project.github_repo = gitinfo.repo_summary(project.repo_path, commit_limit=0)["github_repo"]
         except gitinfo.GitError:
@@ -71,6 +72,9 @@ def create_project(body: ProjectCreate, session: SessionDep):
     project = Project.model_validate(body.model_dump(exclude={"key"}), update={"key": key})
     _detect_github_repo(project)
     session.add(project)
+    session.flush()  # personal projects' folders are named by id
+    personal.assign_folder(project)
+    personal.prepare_folder(project)
     session.commit()
     session.refresh(project)
     return _to_read(session, project)
@@ -93,8 +97,13 @@ def update_project(project_id: int, body: ProjectUpdate, session: SessionDep):
             raise HTTPException(400, "Scratch is built in: it can't be renamed, paused or archived.")
         if "repo_path" in changes and not (changes["repo_path"] or "").strip():
             changes["repo_path"] = str(scratch.default_folder())  # blank means back to Mercury's own folder
+    if project.scratch and changes.get("kind", project.kind) != project.kind:
+        raise HTTPException(400, "Scratch is built in: it can't become a coding or personal project.")
     project.sqlmodel_update(changes)
     scratch.prepare_folder(project)
+    if not project.scratch:
+        personal.assign_folder(project)  # blank means Mercury's own folder, as for Scratch
+        personal.prepare_folder(project)
     if not project.scratch:  # its folder may sit inside some unrelated checkout (e.g. a home-folder repo)
         _detect_github_repo(project)
     project.updated_at = utcnow()

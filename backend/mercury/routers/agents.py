@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Response, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from sqlmodel import Session, and_, or_, select
 
@@ -28,6 +29,7 @@ from ..models import (
     Task,
 )
 from ..services import attachments, organizer, preferences
+from ..services.agent_memory import FILE_TOOLS
 from .deps import RunsDep, SessionDep, get_project_or_404
 
 router = APIRouter(prefix="/api", tags=["agents"])
@@ -219,6 +221,40 @@ def run_events(run_id: int, session: SessionDep):
     _get_run(session, run_id)
     events = session.exec(select(AgentEvent).where(AgentEvent.run_id == run_id).order_by(AgentEvent.seq)).all()
     return [_event_dict(e) for e in events]
+
+
+@router.get("/edited-files")
+def edited_files(session: SessionDep, run_id: list[int] = Query(default=[])):
+    """Whether each file the given runs' file tools touched still exists, keyed by path as the agent wrote it.
+
+    The session's "Files changed" panel is built from Edit/Write calls, so it can't see a file the
+    agent later deleted with a shell command; this lets it say so. Only paths from these runs' own
+    tool calls are checked, so it isn't a way to probe arbitrary paths.
+    """
+    out: dict[str, bool] = {}
+    for rid in run_id[:200]:
+        run = _get_run(session, rid)
+        project = session.get(Project, run.project_id)
+        base = Path(project.repo_path) if project and project.repo_path else None
+        events = session.exec(
+            select(AgentEvent).where(AgentEvent.run_id == rid, AgentEvent.kind == "tool_use")
+        ).all()
+        for e in events:
+            payload = json.loads(e.payload)
+            key = FILE_TOOLS.get(payload.get("name"))
+            path = (payload.get("input") or {}).get(key) if key else None
+            if not isinstance(path, str) or not path or path in out:
+                continue
+            p = Path(path)
+            if not p.is_absolute():
+                if base is None:
+                    continue
+                p = base / p
+            try:
+                out[path] = p.is_file()
+            except OSError:
+                out[path] = False
+    return out
 
 
 @router.post("/runs/{run_id}/cancel", response_model=AgentRun)

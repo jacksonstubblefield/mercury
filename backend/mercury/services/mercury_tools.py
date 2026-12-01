@@ -42,7 +42,7 @@ from ..models import (
     utcnow,
 )
 from . import appearance as appearance_store
-from . import attachments, doc_collections, doc_store, preferences, refs, themes
+from . import attachments, doc_collections, doc_store, preferences, refs, task_tree, themes
 
 SERVER_NAME = "mercury"
 TASK_TOOL_NAMES = ("list_tasks", "create_task", "update_task", "view_task_images")
@@ -107,18 +107,44 @@ def next_position(session: Session, project_id: int, status: TaskStatus) -> floa
     return (last or 0) + 1
 
 
-def _task_dict(task: Task, key: str | None, full: bool = True) -> dict[str, Any]:
+class _Tree:
+    """Each task's number and subtask count in a project, for naming parents and counting subtasks."""
+
+    def __init__(self, s: Session, project_id: int):
+        rows = s.exec(select(Task.id, Task.number, Task.parent_id).where(Task.project_id == project_id)).all()
+        self.numbers = {tid: number for tid, number, _ in rows}
+        self.children: dict[int, int] = {}
+        for _, _, parent_id in rows:
+            if parent_id is not None:
+                self.children[parent_id] = self.children.get(parent_id, 0) + 1
+
+
+def _task_dict(task: Task, key: str | None, tree: _Tree | None = None, full: bool = True) -> dict[str, Any]:
     description = task.description
     if not full and len(description) > MAX_LISTED_DESCRIPTION:
         description = description[:MAX_LISTED_DESCRIPTION] + "…"
+    subtasks = tree.children.get(task.id, 0) if tree else 0
     return {
         "id": refs.task_ref(key, task.number),
         "title": task.title,
         "status": task.status.value,
         "priority": task.priority.value,
+        **({"parent": refs.task_ref(key, tree.numbers.get(task.parent_id))} if tree and task.parent_id else {}),
+        **({"subtasks": subtasks} if subtasks else {}),
         "description": description,
         **({"pictures": len(task.images)} if task.images else {}),
     }
+
+
+def _parent_arg(s: Session, project_id: int, task: Task, value: Any) -> int | None:
+    """The parent task id an agent asked for ("" or null: top level). Raises TaskTreeError when it's no good."""
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return None
+    parent = refs.get_task(s, project_id, value)
+    if parent is None:
+        raise task_tree.TaskTreeError(f"Task {value} isn't in this project. Use list_tasks to find task ids.")
+    task_tree.check_parent(s, task, parent.id)
+    return parent.id
 
 
 def _ok(data: Any) -> dict[str, Any]:
@@ -133,7 +159,8 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
     @tool(
         "list_tasks",
         "List this project's tasks in Mercury (the user's project board). Done tasks are left out "
-        "unless you ask for them or filter by status.",
+        "unless you ask for them or filter by status. A subtask names its \"parent\" task; a task with "
+        "subtasks says how many (\"subtasks\").",
         {
             "type": "object",
             "properties": {
@@ -156,12 +183,16 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
         with Session(get_engine()) as s:
             key = refs.project_key(s, project_id)
             tasks = s.exec(query.order_by(Task.status, Task.position, Task.id)).all()
-            return _ok([_task_dict(t, key, full=bool(args.get("full"))) for t in tasks])
+            tree = _Tree(s, project_id)
+            return _ok([_task_dict(t, key, tree, full=bool(args.get("full"))) for t in tasks])
 
     @tool(
         "create_task",
         "Create a task on this project's Mercury board. Use it when the user asks you to plan, "
-        "break down, or record follow-up work, instead of giving them a list to paste.",
+        "break down, or record follow-up work, instead of giving them a list to paste. When it's part of a "
+        "bigger task (a piece of a breakdown, or follow-up on an existing task), pass parent_id to make it a "
+        "subtask so related work stays together. The user can start a new agent on the task with one press "
+        "from your transcript, so write the description so someone without this conversation could pick it up.",
         {
             "type": "object",
             "properties": {
@@ -169,6 +200,10 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
                 "description": {"type": "string", "description": "Details, acceptance criteria, context (Markdown)."},
                 "status": {"type": "string", "enum": _STATUSES, "description": "Default: todo."},
                 "priority": {"type": "string", "enum": _PRIORITIES, "description": "Default: medium."},
+                "parent_id": {
+                    **_TASK_ID,
+                    "description": "Make it a subtask of this task, e.g. \"MER-12\". Subtasks can have subtasks.",
+                },
             },
             "required": ["title"],
         },
@@ -187,10 +222,14 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
                 priority=TaskPriority(args.get("priority") or TaskPriority.medium),
                 position=next_position(s, project_id, status),
             )
+            try:
+                task.parent_id = _parent_arg(s, project_id, task, args.get("parent_id"))
+            except task_tree.TaskTreeError as exc:
+                return _error(str(exc))
             s.add(task)
             s.commit()
             s.refresh(task)
-            return _ok(_task_dict(task, refs.project_key(s, project_id)))
+            return _ok(_task_dict(task, refs.project_key(s, project_id), _Tree(s, project_id)))
 
     @tool(
         "update_task",
@@ -208,6 +247,10 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
                 },
                 "status": {"type": "string", "enum": _STATUSES},
                 "priority": {"type": "string", "enum": _PRIORITIES},
+                "parent_id": {
+                    "type": ["string", "integer", "null"],
+                    "description": "Move it under this task, e.g. \"MER-12\"; null or \"\" makes it a top-level task.",
+                },
             },
             "required": ["task_id"],
         },
@@ -228,6 +271,11 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
                 task.description = f"{task.description.rstrip()}\n\n{args['append_note']}".lstrip()
             if args.get("priority"):
                 task.priority = TaskPriority(args["priority"])
+            if "parent_id" in args:
+                try:
+                    task.parent_id = _parent_arg(s, project_id, task, args["parent_id"])
+                except task_tree.TaskTreeError as exc:
+                    return _error(str(exc))
             if args.get("status") and TaskStatus(args["status"]) != task.status:
                 task.status = TaskStatus(args["status"])
                 task.position = next_position(s, project_id, task.status)
@@ -235,7 +283,7 @@ def build_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
             s.add(task)
             s.commit()
             s.refresh(task)
-            return _ok(_task_dict(task, refs.project_key(s, project_id)))
+            return _ok(_task_dict(task, refs.project_key(s, project_id), _Tree(s, project_id)))
 
     @tool(
         "view_task_images",
@@ -362,12 +410,13 @@ def build_organizer_task_tools(project_id: int) -> list[SdkMcpTool[Any]]:
             for run in s.exec(select(AgentRun).where(AgentRun.task_id.in_(merge_ids))).all():
                 run.task_id = keep.id
                 s.add(run)
+            task_tree.fold_children(s, keep, merged)  # their subtasks become keep's
             deleted = [ref(t) for t in merged]
             for t in merged:
                 s.delete(t)
             s.commit()
             s.refresh(keep)
-            return _ok({"kept": _task_dict(keep, key), "deleted": deleted})
+            return _ok({"kept": _task_dict(keep, key, _Tree(s, project_id)), "deleted": deleted})
 
     @tool(
         "reorder_tasks",

@@ -3,25 +3,47 @@ import { api, openExternal } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
 import { ACTIVE_STATUSES, groupSessions, plainExcerpt, runLabel, sessionCost, sessionSummary, type Session } from "../sessions";
 import { taskRef } from "../refs";
+import { ancestorsOf, descendantIds, subtasksOf } from "../taskTree";
 import { TASK_COLUMNS, type Task, type TaskPriority, type TaskStatus } from "../types";
 import { Markdown } from "./Markdown";
 import { ImageStrip, MAX_IMAGES, MessageImages, usePastedImages } from "./PastedImages";
 
+const COLUMN_LABEL = new Map(TASK_COLUMNS.map((c) => [c.status, c.label]));
+
 interface Props {
   task: Task;
+  /** All of the project's tasks: for the parent picker, the breadcrumb and the subtask list. */
+  tasks: Task[];
   projectKey: string;
   canRunAgent: boolean;
   onClose: () => void;
   onSaved: () => void;
+  /** A subtask was added, or this task was saved before opening another one. */
+  onTasksChanged: () => void;
+  /** Show another task (a parent or subtask) in this modal's place. */
+  onOpenTask: (task: Task) => void;
   onRunAgent: (task: Task) => void;
   onOpenRun: (runId: number) => void;
 }
 
-export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onRunAgent, onOpenRun }: Props) {
+export function TaskModal({
+  task,
+  tasks,
+  projectKey,
+  canRunAgent,
+  onClose,
+  onSaved,
+  onTasksChanged,
+  onOpenTask,
+  onRunAgent,
+  onOpenRun,
+}: Props) {
   const [title, setTitle] = useState(task.title);
   const [description, setDescription] = useState(task.description);
   const [status, setStatus] = useState<TaskStatus>(task.status);
   const [priority, setPriority] = useState<TaskPriority>(task.priority);
+  const [parentId, setParentId] = useState<number | null>(task.parent_id);
+  const [subtaskDraft, setSubtaskDraft] = useState("");
   const [preview, setPreview] = useState(false);
   // Pictures already saved on the task that are still kept, and new ones waiting for Save.
   const [kept, setKept] = useState<string[]>(task.images ?? []);
@@ -35,8 +57,17 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
     description !== task.description ||
     status !== task.status ||
     priority !== task.priority ||
+    parentId !== task.parent_id ||
     imagesChanged ||
     pasted.images.length > 0;
+
+  const ancestors = useMemo(() => ancestorsOf(tasks, task), [tasks, task]);
+  const subtasks = useMemo(() => subtasksOf(tasks, task.id), [tasks, task.id]);
+  // A task can go under any other task of the project except itself and its own subtasks.
+  const parentOptions = useMemo(() => {
+    const below = descendantIds(tasks, task.id);
+    return tasks.filter((t) => t.id !== task.id && !below.has(t.id)).sort((a, b) => a.number - b.number);
+  }, [tasks, task.id]);
 
   const runs = useLoader(() => api.runs(task.project_id, task.id), [task.project_id, task.id]);
   const sessions = useMemo(() => groupSessions(runs.data ?? []), [runs.data]);
@@ -52,6 +83,7 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
         description,
         status,
         priority,
+        parent_id: parentId,
         // Only send the list when it changed, so pictures added elsewhere meanwhile aren't dropped.
         ...(imagesChanged ? { images: kept } : {}),
         ...(pasted.images.length ? { add_images: pasted.payload } : {}),
@@ -73,8 +105,32 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
     onOpenRun(session.latest.id);
   }
 
+  /** Show a parent or subtask instead, keeping any edits made here. */
+  async function openTask(other: Task) {
+    if (dirty && title.trim()) {
+      if (!(await save())) return;
+      onTasksChanged();
+    }
+    onOpenTask(other);
+  }
+
+  async function addSubtask() {
+    const subtaskTitle = subtaskDraft.trim();
+    if (!subtaskTitle) return;
+    setError(null);
+    try {
+      await api.createTask(task.project_id, { title: subtaskTitle, parent_id: task.id });
+      setSubtaskDraft("");
+      onTasksChanged();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }
+
   async function remove() {
-    if (!confirm(`Delete task "${task.title}"?`)) return;
+    const n = subtasks.length;
+    const lifted = n ? ` Its ${n} subtask${n > 1 ? "s" : ""} will move up a level.` : "";
+    if (!confirm(`Delete task "${task.title}"?${lifted}`)) return;
     await api.deleteTask(task.id);
     onSaved();
   }
@@ -84,7 +140,17 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
       {/* Screenshots can be pasted or dropped anywhere in the modal. */}
       <div className="modal" {...pasted.handlers}>
         <div className="row">
-          <span className="faint">{taskRef(projectKey, task)}</span>
+          <span className="task-crumbs faint">
+            {ancestors.map((a) => (
+              <span key={a.id}>
+                <a href="#" title={a.title} onClick={(e) => (e.preventDefault(), void openTask(a))}>
+                  {taskRef(projectKey, a)}
+                </a>
+                {" › "}
+              </span>
+            ))}
+            {taskRef(projectKey, task)}
+          </span>
           {task.github_url && (
             <a href="#" onClick={(e) => (e.preventDefault(), openExternal(task.github_url!))}>
               GitHub #{task.github_issue_number}
@@ -111,6 +177,17 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
               {(["low", "medium", "high", "urgent"] as const).map((p) => (
                 <option key={p} value={p}>
                   {p}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div style={{ flex: 2, minWidth: 0 }}>
+            <label>Subtask of</label>
+            <select value={parentId ?? ""} onChange={(e) => setParentId(e.target.value ? Number(e.target.value) : null)}>
+              <option value="">Nothing (top level)</option>
+              {parentOptions.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {taskRef(projectKey, t)} · {t.title}
                 </option>
               ))}
             </select>
@@ -167,6 +244,41 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
         )}
         {pasted.error && <p className="error-text">{pasted.error}</p>}
 
+        <label>
+          Subtasks
+          {subtasks.length > 0 && (
+            <span className="faint">
+              {" "}
+              ({subtasks.filter((t) => t.status === "done").length}/{subtasks.length} done)
+            </span>
+          )}
+        </label>
+        <div className="task-subtasks">
+          {subtasks.map((t) => (
+            <div
+              key={t.id}
+              className="task-subtask"
+              role="button"
+              tabIndex={0}
+              title="Open this subtask"
+              onClick={() => void openTask(t)}
+              onKeyDown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), void openTask(t))}
+            >
+              <span className={`task-status ${t.status}`}>{COLUMN_LABEL.get(t.status)}</span>
+              <span className="faint">{taskRef(projectKey, t)}</span>
+              <span className="task-subtask-title">{t.title}</span>
+              <SubtaskCount n={subtasksOf(tasks, t.id).length} />
+            </div>
+          ))}
+          <input
+            className="add-subtask"
+            placeholder="+ Add subtask"
+            value={subtaskDraft}
+            onChange={(e) => setSubtaskDraft(e.target.value)}
+            onKeyDown={(e) => e.key === "Enter" && void addSubtask()}
+          />
+        </div>
+
         {sessions.length > 0 && (
           <>
             <label>
@@ -214,6 +326,11 @@ export function TaskModal({ task, projectKey, canRunAgent, onClose, onSaved, onR
       </div>
     </div>
   );
+}
+
+/** How many subtasks a subtask has of its own, if any. */
+function SubtaskCount({ n }: { n: number }) {
+  return n ? <span className="faint">{n} subtask{n > 1 ? "s" : ""}</span> : null;
 }
 
 const STATUS_NOTE: Partial<Record<string, string>> = {

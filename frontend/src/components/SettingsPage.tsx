@@ -32,6 +32,14 @@ const OPEN_SCROLL: { value: SessionOpenScroll; label: string; hint: string }[] =
   },
 ];
 
+// Days a task stays in Done; 0 never archives.
+const ARCHIVE_AFTER = [1, 3, 7, 14, 30, 90, 0];
+
+function archiveLabel(days: number): string {
+  if (days === 0) return "Never";
+  return `After ${days} day${days === 1 ? "" : "s"}${days === 7 ? " (default)" : ""}`;
+}
+
 type SaveStatus ="idle" | "saving" | "saved" | "error";
 
 /** App-wide settings. Theme settings live on the Appearance page. */
@@ -139,6 +147,44 @@ export function SettingsPage() {
                   </span>
                 </span>
               </label>
+              <label className="settings-choice" style={{ marginTop: 12 }}>
+                <input
+                  type="checkbox"
+                  checked={p.agent_browser}
+                  onChange={(e) => void change({ agent_browser: e.target.checked })}
+                />
+                <span>
+                  <b>Browser for agents</b>
+                  <span className="faint">
+                    Agents can open a Chrome window to browse, click around and take screenshots. It uses a fresh
+                    profile, not your logins. Needs Node.js; starts from the next message. Only you can turn this on.
+                  </span>
+                </span>
+              </label>
+            </div>
+
+            <div className="card">
+              <h3>Board</h3>
+              <label htmlFor="archive-after">Archive done tasks</label>
+              <select
+                id="archive-after"
+                value={p.archive_done_tasks_after_days}
+                onChange={(e) => void change({ archive_done_tasks_after_days: Number(e.target.value) })}
+              >
+                {/* An agent may have set a number that isn't one of the choices. */}
+                {[...new Set([p.archive_done_tasks_after_days, ...ARCHIVE_AFTER])]
+                  .sort((a, b) => (a || Infinity) - (b || Infinity))
+                  .map((days) => (
+                    <option key={days} value={days}>
+                      {archiveLabel(days)}
+                    </option>
+                  ))}
+              </select>
+              <p className="faint settings-hint">
+                {p.archive_done_tasks_after_days === 0
+                  ? "Done tasks stay on the board."
+                  : "Archived tasks leave the board but aren't deleted. Show them from the bottom of the Done column."}
+              </p>
             </div>
 
             <div className="card">

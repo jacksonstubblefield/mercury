@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useMemo, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
 import type { AgentEvent, Project, ScmRepoStatus } from "../types";
@@ -165,6 +165,8 @@ interface ChangedFile {
   inRepo: boolean;
   edits: FileEdit[];
   created: boolean;
+  /** The file is gone now: removed after Claude's edits, e.g. by a shell command, which the edit list can't see. */
+  deleted: boolean;
 }
 
 type ViewMode = "commit" | "session" | "file";
@@ -185,6 +187,26 @@ export function ChangesPanel({
   onClose: () => void;
 }) {
   const repoPath = project.repo_path;
+
+  // Which edited files still exist. Edits only show what the file tools did, so a file Claude
+  // created and then removed with a shell command would otherwise still look new.
+  const runIds = useMemo(() => [...new Set(edits.map((e) => e.runId))].sort((a, b) => a - b), [edits]);
+  const runIdsRef = useRef(runIds);
+  runIdsRef.current = runIds;
+  // Not useLoader: that clears its data on reload, which would make "deleted" flicker as new edits arrive.
+  const [existing, setExisting] = useState<Record<string, boolean>>({});
+  const reloadExisting = useCallback(async () => {
+    const ids = runIdsRef.current;
+    if (!ids.length) return setExisting({});
+    const res = await api.editedFiles(ids).catch(() => null);
+    if (res) setExisting(res);
+  }, []);
+  const gone = useMemo(() => {
+    const out = new Set<string>();
+    for (const [path, exists] of Object.entries(existing)) if (!exists) out.add(pathKey(path));
+    return out;
+  }, [existing]);
+
   const files = useMemo(() => {
     const byKey = new Map<string, ChangedFile>();
     for (const e of edits) {
@@ -192,21 +214,24 @@ export function ChangesPanel({
       let f = byKey.get(key);
       if (!f) {
         const rel = relativeTo(e.path, repoPath);
-        f = { key, path: e.path, shown: rel ?? norm(e.path), inRepo: rel !== null, edits: [], created: e.created };
+        f = { key, path: e.path, shown: rel ?? norm(e.path), inRepo: rel !== null, edits: [], created: e.created, deleted: gone.has(key) };
         byKey.set(key, f);
       }
       f.edits.push(e);
     }
-    return [...byKey.values()].sort((a, b) => Number(b.inRepo) - Number(a.inRepo) || a.shown.localeCompare(b.shown));
-  }, [edits, repoPath]);
+    return [...byKey.values()].sort(
+      (a, b) => Number(b.inRepo) - Number(a.inRepo) || Number(a.deleted) - Number(b.deleted) || a.shown.localeCompare(b.shown),
+    );
+  }, [edits, repoPath, gone]);
 
   // Uncommitted changes the file tools didn't make (shell commands, other editors, earlier work).
   const status = useLoader(() => (repoPath ? api.scmStatus(project.id).catch(() => null) : Promise.resolve(null)), [project.id, repoPath]);
-  usePolling(status.reload, 4000, active);
+  const { reload: reloadStatus } = status;
+  const refresh = useCallback(() => Promise.all([reloadStatus(), reloadExisting()]), [reloadStatus, reloadExisting]);
+  usePolling(refresh, 4000, active);
   useEffect(() => {
-    void status.reload();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [edits.length, active]);
+    void refresh();
+  }, [refresh, edits.length, active]);
   const repo: ScmRepoStatus | null = status.data && status.data.is_repo ? status.data : null;
   const others = useMemo(() => {
     if (!repo) return [];
@@ -247,12 +272,28 @@ export function ChangesPanel({
                 key={f.key}
                 className={`scm-file ${selFile?.key === f.key ? "active" : ""}`}
                 onClick={() => onSelect(f.path)}
-                title={f.inRepo ? f.path : `${f.path}\n(outside the project folder)`}
+                title={[
+                  f.path,
+                  !f.inRepo && "(outside the project folder)",
+                  f.deleted && (f.created ? "Created in this session, then deleted." : "Deleted since Claude edited it."),
+                ]
+                  .filter(Boolean)
+                  .join("\n")}
               >
-                <span className="scm-name">{name}</span>
+                <span className={`scm-name ${f.deleted ? "deleted" : ""}`}>{name}</span>
                 <span className="scm-dir">{f.inRepo ? dir : `${dir} · outside project`}</span>
-                <span className="faint changes-count">{f.edits.length > 1 ? `${f.edits.length} edits` : f.created ? "new" : ""}</span>
-                <DiffStat added={added} removed={removed} />
+                <span className="faint changes-count">
+                  {f.deleted
+                    ? f.created
+                      ? "new, then deleted"
+                      : "deleted"
+                    : f.edits.length > 1
+                      ? `${f.edits.length} edits`
+                      : f.created
+                        ? "new"
+                        : ""}
+                </span>
+                {!f.deleted && <DiffStat added={added} removed={removed} />}
               </li>
             );
           })}
@@ -286,6 +327,7 @@ export function ChangesPanel({
           inRepo={selFile.inRepo}
           // e.g. Scratch's folder: "Since last commit" and "File" both need a git repository
           noGit={status.data?.is_repo === false}
+          deleted={selFile.deleted}
           edits={selFile.edits}
           refreshKey={status.data}
         />
@@ -306,6 +348,7 @@ function FileViewer({
   shown,
   inRepo,
   noGit = false,
+  deleted = false,
   edits,
   refreshKey,
 }: {
@@ -316,6 +359,8 @@ function FileViewer({
   inRepo: boolean;
   /** The project folder is known not to be a git repository. */
   noGit?: boolean;
+  /** The file no longer exists. */
+  deleted?: boolean;
   edits: FileEdit[];
   refreshKey: unknown;
 }) {
@@ -323,7 +368,7 @@ function FileViewer({
   const modes: { id: ViewMode; label: string; title: string }[] = [
     ...(fromGit ? [{ id: "commit" as const, label: "Since last commit", title: "Everything that differs from the last commit, whoever changed it" }] : []),
     ...(edits.length ? [{ id: "session" as const, label: `Claude's edits (${edits.length})`, title: "Each edit Claude made to this file in this session, in order" }] : []),
-    ...(fromGit ? [{ id: "file" as const, label: "File", title: "The file as it is now" }] : []),
+    ...(fromGit && !deleted ? [{ id: "file" as const, label: "File", title: "The file as it is now" }] : []),
   ];
   const [picked, setMode] = useState<ViewMode>(modes[0]?.id ?? "session");
   // The picked view can go away once the folder turns out not to be a repository.
@@ -351,7 +396,10 @@ function FileViewer({
         </div>
       )}
       <div className="changes-viewer-body">
-        {!fromGit && (
+        {deleted && mode === "session" && (
+          <p className="faint scm-hint">This file has since been deleted. These are Claude's edits from before that.</p>
+        )}
+        {!fromGit && !deleted && (
           <p className="faint scm-hint">
             {inRepo ? "This folder isn't a git repository" : "This file is outside the project folder"}, so only Claude's own
             edits can be shown.

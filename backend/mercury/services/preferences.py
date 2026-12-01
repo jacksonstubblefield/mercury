@@ -22,7 +22,7 @@ log = logging.getLogger(__name__)
 
 
 # Settings only the user can change, so an agent can't widen its own access.
-USER_ONLY = frozenset({"agent_settings_access"})
+USER_ONLY = frozenset({"agent_settings_access", "agent_browser"})
 
 
 class SettingsError(ValueError):
