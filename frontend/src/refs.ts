@@ -4,6 +4,11 @@ export function taskRef(key: string, task: { number: number }): string {
   return `${key}-${task.number}`;
 }
 
+/** The prompt a session on a task starts with (Run now, and the New session form's starting text). */
+export function taskPrompt(key: string, task: { number: number; title: string }): string {
+  return `Complete task ${taskRef(key, task)}: ${task.title}`;
+}
+
 export function docRef(key: string, doc: { number: number }): string {
   return `${key}-D${doc.number}`;
 }

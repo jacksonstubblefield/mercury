@@ -32,6 +32,27 @@ def test_project_crud_and_counts(client):
     assert client.get(f"/api/projects/{p['id']}").status_code == 404
 
 
+def test_projects_keep_the_order_the_user_drags_them_into(client):
+    a, b, c = (_project(client, name=n)["id"] for n in ("Alpha", "Bravo", "Charlie"))
+
+    def order():
+        return [p["id"] for p in client.get("/api/projects").json() if not p["scratch"]]
+
+    assert order() == [a, b, c]  # new projects go last
+
+    r = client.put("/api/projects/order", json={"ids": [b, c, a]})
+    assert r.status_code == 200, r.text
+    assert [p["id"] for p in r.json() if not p["scratch"]] == [b, c, a]
+    assert order() == [b, c, a]
+
+    # Ones left out (and unknown ids) don't break it: they keep their place after the listed ones.
+    client.put("/api/projects/order", json={"ids": [a, 9999]})
+    assert order() == [a, b, c]
+
+    d = _project(client, name="Aardvark")["id"]
+    assert order() == [a, b, c, d]
+
+
 def test_task_positions_and_update(client):
     p = _project(client)
     t1 = client.post(f"/api/projects/{p['id']}/tasks", json={"title": "one"}).json()

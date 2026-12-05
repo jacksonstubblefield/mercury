@@ -218,11 +218,14 @@ def reindex(session: Session, doc: Doc) -> None:
     bump_generation()
 
 
-def save_doc(session: Session, doc: Doc, *, summary: Optional[str] = None, touch: bool = True) -> Doc:
+def save_doc(
+    session: Session, doc: Doc, *, summary: Optional[str] = None, touch: bool = True, commit: bool = True
+) -> Doc:
     """Persist a new or changed doc, keep its summary bookkeeping right, and reindex it.
 
     Pass `summary` when the caller wrote one for the doc's current content. Otherwise
-    a changed doc's summary goes stale and the summary worker rewrites it.
+    a changed doc's summary goes stale and the summary worker rewrites it. With
+    commit=False the caller commits (to save several things together).
     """
     doc.content_hash = content_hash(doc.title, doc.body)
     if summary is not None:
@@ -233,8 +236,9 @@ def save_doc(session: Session, doc: Doc, *, summary: Optional[str] = None, touch
     session.add(doc)
     session.flush()
     reindex(session, doc)
-    session.commit()
-    session.refresh(doc)
+    if commit:
+        session.commit()
+        session.refresh(doc)
     return doc
 
 

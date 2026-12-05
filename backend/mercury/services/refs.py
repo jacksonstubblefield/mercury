@@ -171,6 +171,13 @@ def _assign(session: OrmSession, _ctx, _instances) -> None:
             o.number = _next(session, "doc_seq", o.project_id)
 
 
+def move(session: Session, item: Task | Doc, project_id: int) -> None:
+    """Put a task or doc in another project, with the next number there. Caller commits."""
+    item.number = _next(session, "task_seq" if isinstance(item, Task) else "doc_seq", project_id)
+    item.project_id = project_id
+    session.add(item)
+
+
 # --------------------------------------------------------------------------- migration
 
 

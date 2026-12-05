@@ -85,16 +85,30 @@ export function sessionCost(session: Session): number {
   return session.runs.reduce((sum, r) => sum + (r.cost_usd ?? 0), 0);
 }
 
-/**
- * The agent's own wrap-up for a session: the newest turn's final message. Agents are told to
- * end every run with a short summary of what they changed, so this needs no extra model call.
- */
-export function sessionSummary(session: Session): { text: string; kind: "result" | "error" | "none" } {
+export interface SessionSummary {
+  kind: "result" | "error" | "none";
+  /** The agent's own wrap-up (the newest turn's final message), or the error it failed with. */
+  text: string;
+  /** A short plain-language summary of the session, written by Mercury from the wrap-ups; null until written. */
+  headline: string | null;
+  /** The run the wrap-up comes from. */
+  run: AgentRun | null;
+}
+
+/** How a session ended, from the newest run that has something to say. */
+export function sessionSummary(session: Session): SessionSummary {
   for (const run of [...session.runs].reverse()) {
-    if (run.status === "failed" && run.error) return { text: run.error, kind: "error" };
-    if (run.result?.trim()) return { text: run.result.trim(), kind: "result" };
+    if (run.status === "failed" && run.error) return { kind: "error", text: run.error, headline: null, run };
+    if (run.result?.trim()) return { kind: "result", text: run.result.trim(), headline: run.summary?.trim() || null, run };
   }
-  return { text: "", kind: "none" };
+  return { kind: "none", text: "", headline: null, run: null };
+}
+
+/** The run to ask Mercury to summarize, when a finished session's wrap-up has no summary yet. */
+export function runNeedingSummary(session: Session): AgentRun | null {
+  const { kind, headline, run } = sessionSummary(session);
+  if (kind !== "result" || headline || !run || run.status !== "succeeded" || run.task_id == null) return null;
+  return ACTIVE_STATUSES.has(session.latest.status) ? null : run;
 }
 
 /** Flatten Markdown to one line of plain text for a preview. */

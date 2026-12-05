@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query, Response, WebSocket, WebSocketDisconnect
@@ -18,6 +19,8 @@ from ..models import (
     AgentRun,
     AgentRunCreate,
     ApprovalDecision,
+    Doc,
+    MoveOutRequest,
     OrganizeRequest,
     PermissionMode,
     PermissionModeUpdate,
@@ -26,13 +29,15 @@ from ..models import (
     RunPurpose,
     RunStatus,
     SessionAttention,
+    SkillInfo,
     Task,
 )
-from ..services import attachments, organizer, preferences
+from ..services import attachments, move_out, organizer, personal, preferences, scratch
 from ..services.agent_memory import FILE_TOOLS
 from .deps import RunsDep, SessionDep, get_project_or_404
 
 router = APIRouter(prefix="/api", tags=["agents"])
+log = logging.getLogger(__name__)
 
 
 def _event_dict(e: AgentEvent) -> dict:
@@ -72,6 +77,21 @@ def list_runs(project_id: int, session: SessionDep, task_id: int | None = None):
     if task_id is not None:
         query = query.where(AgentRun.task_id == task_id)
     return session.exec(query.order_by(AgentRun.id.desc())).all()
+
+
+@router.get("/projects/{project_id}/skills", response_model=list[SkillInfo])
+async def list_skills(project_id: int, session: SessionDep, runs: RunsDep, refresh: bool = False):
+    """The skills this project's agent sessions can use (see services/skills.py). Empty without a folder."""
+    project = get_project_or_404(session, project_id)
+    scratch.prepare_folder(project)
+    personal.prepare_folder(project)
+    if not project.repo_path or not Path(project.repo_path).is_dir():
+        return []
+    try:
+        return await runs.skills.list(project.repo_path, refresh=refresh)
+    except Exception as e:
+        log.warning("couldn't list the skills for project %s", project_id, exc_info=True)
+        raise HTTPException(502, f"Couldn't ask Claude Code for its skills: {str(e) or type(e).__name__}") from e
 
 
 @router.post("/projects/{project_id}/runs", response_model=AgentRun, status_code=201)
@@ -133,7 +153,42 @@ async def organize(project_id: int, body: OrganizeRequest, session: SessionDep, 
         model=_resolve_model(None, project),
         # Organizer tools are all pre-approved, so this mode never stops to ask; anything else would.
         permission_mode=PermissionMode.default,
-        seen=True,  # its results land on the board or in the docs, not in a session to come back to
+    )
+    session.add(run)
+    session.commit()
+    session.refresh(run)
+    runs.start(run.id)
+    return run
+
+
+@router.post("/projects/{project_id}/move-out", response_model=AgentRun, status_code=201)
+async def start_move_out(project_id: int, body: MoveOutRequest, session: SessionDep, runs: RunsDep):
+    """Start a conversation that helps the user move work out of Scratch and into a project (services/move_out.py)."""
+    project = get_project_or_404(session, project_id)
+    if not project.scratch:
+        raise HTTPException(400, "Only work in Scratch can be moved to a project.")
+    if sum(i is not None for i in (body.task_id, body.doc_id, body.run_id)) > 1:
+        raise HTTPException(400, "Pass one task, doc or session.")
+    task = session.get(Task, body.task_id) if body.task_id is not None else None
+    doc = session.get(Doc, body.doc_id) if body.doc_id is not None else None
+    moving = session.get(AgentRun, body.run_id) if body.run_id is not None else None
+    for wanted, item in ((body.task_id, task), (body.doc_id, doc), (body.run_id, moving)):
+        if wanted is not None and (item is None or item.project_id != project_id):
+            raise HTTPException(404, "That isn't in Scratch.")
+    if moving is not None:
+        if moving.purpose != RunPurpose.work:
+            raise HTTPException(400, "Organizer runs can't be moved.")
+        chain = move_out.chain_of(session, moving)
+        if move_out.is_active(chain):
+            raise HTTPException(409, "Wait for this conversation to finish before moving it.")
+        moving = chain[0]
+    prefs = preferences.load()
+    run = AgentRun(
+        project_id=project_id,
+        # Not linked to the task: a linked run would put it in progress and then in review.
+        prompt=move_out.prompt(project, task, doc, moving),
+        model=_resolve_model(None, project, prefs),
+        permission_mode=move_out.permission_mode(project.default_permission_mode or prefs.default_permission_mode),
     )
     session.add(run)
     session.commit()
@@ -151,13 +206,13 @@ def _excerpt(text: str | None, limit: int = 500) -> str | None:
 
 @router.get("/sessions/attention", response_model=list[SessionAttention])
 def sessions_needing_attention(session: SessionDep, runs: RunsDep):
-    """Work sessions across all projects that are running, waiting on the user, or finished and unseen.
+    """Sessions across all projects (organizer runs included) that are running, waiting on the user, or
+    finished and unseen.
 
     Only a session's newest run counts. Waiting sessions come first, then finished ones, then running ones.
     """
     candidates = session.exec(
         select(AgentRun).where(
-            AgentRun.purpose == RunPurpose.work,
             or_(
                 AgentRun.status.in_(list(ACTIVE_RUN_STATUSES)),
                 and_(AgentRun.status.in_(_FINISHED_TO_REVIEW), AgentRun.seen == False),  # noqa: E712
@@ -216,6 +271,24 @@ def get_run(run_id: int, session: SessionDep):
     return _get_run(session, run_id)
 
 
+@router.post("/runs/{run_id}/summary", response_model=AgentRun)
+async def summarize_run(run_id: int, session: SessionDep, runs: RunsDep):
+    """Write the plain-language summary of the session ending in this run, if it has none yet.
+
+    Finished task sessions get one in the background; this is for older ones and failed attempts."""
+    _get_run(session, run_id)
+    try:
+        await runs.summarize_session(run_id)
+    except LookupError as e:
+        raise HTTPException(404, str(e)) from e
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+    except Exception as e:
+        raise HTTPException(502, str(e) or "Couldn't write a summary.") from e
+    session.expire_all()
+    return _get_run(session, run_id)
+
+
 @router.get("/runs/{run_id}/events")
 def run_events(run_id: int, session: SessionDep):
     _get_run(session, run_id)
@@ -235,7 +308,8 @@ def edited_files(session: SessionDep, run_id: list[int] = Query(default=[])):
     for rid in run_id[:200]:
         run = _get_run(session, rid)
         project = session.get(Project, run.project_id)
-        base = Path(project.repo_path) if project and project.repo_path else None
+        folder = run.cwd or (project.repo_path if project else None)
+        base = Path(folder) if folder else None
         events = session.exec(
             select(AgentEvent).where(AgentEvent.run_id == rid, AgentEvent.kind == "tool_use")
         ).all()
@@ -285,6 +359,7 @@ async def follow_up(run_id: int, body: AgentFollowUp, session: SessionDep, runs:
         project_id=parent.project_id,
         task_id=parent.task_id,
         parent_run_id=parent.id,
+        cwd=parent.cwd,
         purpose=parent.purpose,
         prompt=body.prompt,
         images=images,

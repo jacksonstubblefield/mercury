@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import time
 import uuid
 import warnings
 from dataclasses import dataclass, field
@@ -54,9 +55,10 @@ from ..models import (
     TaskStatus,
     utcnow,
 )
-from . import attachments, browser_tools, claude_usage, organizer, personal, preferences, refs, scratch
+from . import attachments, browser_tools, claude_usage, move_out, organizer, personal, preferences, refs, scratch, session_summaries
+from .skills import SkillCatalog
 from .agent_memory import docs_instructions, memory_hooks, scratch_docs_instructions
-from .mercury_tools import ORGANIZER_TASK_TOOLS, SETTINGS_TOOLS
+from .mercury_tools import MOVE_OUT_TOOLS, ORGANIZER_TASK_TOOLS, SETTINGS_TOOLS, MoveOutRun
 from .mercury_tools import PREAPPROVED_TOOL_NAMES as MERCURY_TOOLS
 from .mercury_tools import SERVER_NAME as MERCURY_SERVER
 from .mercury_tools import build_mercury_server, precheck
@@ -69,6 +71,8 @@ MAX_TOOL_RESULT_CHARS = 20_000
 MAX_CLI_LINE_BYTES = 64 * 1024 * 1024
 # After a turn ends with queued messages still waiting, how long to wait for the CLI to start on them.
 NEXT_TURN_TIMEOUT = 30.0
+# After writing a session summary fails, how long before another try (so reopening a task doesn't hammer Claude).
+SUMMARY_RETRY_SECONDS = 300.0
 
 # Tools that acceptEdits mode auto-approves; used when switching modes mid-run.
 EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
@@ -250,7 +254,9 @@ def build_system_append(
     parent: Task | None = None,
     subtasks: list[Task] | None = None,
     browser: bool = False,
+    cwd: str | None = None,
 ) -> str:
+    """`cwd`: the folder the session runs in, when that isn't the project's (it was moved out of Scratch)."""
     lines = [
         "You are running inside Mercury, the user's project manager and coding workspace.",
         f"Project: {project.name}",
@@ -268,6 +274,17 @@ def build_system_append(
             "of here with the board and docs. Most of the work is planning, research, writing and keeping the board "
             f"and docs up to date. Your working folder ({project.repo_path}) is where this project's files live, "
             "not a codebase."
+        )
+    if cwd and cwd != project.repo_path:
+        lines.append(
+            "This conversation started in Mercury's Scratch space and was then moved to this project. Your working "
+            f"folder is still {cwd}, because a conversation can only be continued from the folder it started in. "
+            + (
+                f"The project's own files are in {project.repo_path}: work there, with full paths (and git -C)."
+                if project.repo_path
+                else "The project has no folder of its own yet."
+            )
+            + " Task and doc ids from before the move have new ones in this project."
         )
     if project.description:
         lines.append(f"Project description: {project.description}")
@@ -295,6 +312,7 @@ def build_system_append(
             )
     lines.append(
         f"Tasks and docs have per-project ids: {project.key}-12 is task 12 and {project.key}-D3 is doc 3 of this project. "
+        f"When you mention a task or doc in your messages, write its id ({project.key}-12, {project.key}-D3): the user can click it to open it. "
         "You can read and manage this project's tasks on the Mercury board with the "
         f"mcp__{MERCURY_SERVER}__list_tasks, create_task and update_task tools (view_task_images shows a task's pictures). When the user asks you to plan, "
         "break down or record work, create the tasks directly rather than giving them a list to paste. "
@@ -325,6 +343,8 @@ def build_system_append(
     if project.id is not None:
         docs = scratch_docs_instructions if project.scratch else docs_instructions
         lines.append("\n" + docs(project.id))
+    if project.scratch:
+        lines.append("\n" + move_out.instructions(f"mcp__{MERCURY_SERVER}__"))
     return "\n".join(lines)
 
 
@@ -344,7 +364,11 @@ class RunManager:
         self._seq: dict[int, int] = {}
         self._modes: dict[int, PermissionMode] = {}  # live permission mode of active runs
         self._inboxes: dict[int, _Inbox] = {}
+        self._move_later: dict[int, int] = {}  # run id -> project its conversation moves to when the run ends
         self._background: set[asyncio.Task] = set()  # work that outlives the run that started it
+        self._summaries: dict[int, asyncio.Future] = {}  # run id -> session summary being written
+        self._summary_failed: dict[int, float] = {}  # run id -> when writing its summary last failed
+        self.skills = SkillCatalog(client_factory)  # what the user can pick in the message box
 
     # ------------------------------------------------------------------ lifecycle
 
@@ -584,12 +608,68 @@ class RunManager:
         self._background.add(task)  # the event loop alone doesn't keep a task alive
         task.add_done_callback(self._background.discard)
 
+    # ------------------------------------------------------------------ session summaries
+
+    async def summarize_session(self, run_id: int) -> str:
+        """The plain-language summary of the session ending in this run, written once and stored on the run.
+
+        Raises LookupError for an unknown run, ValueError when it can't have one (see
+        session_summaries.can_summarize, or summaries are off), RuntimeError when writing it failed.
+        """
+        pending = self._summaries.get(run_id)
+        if pending is None:
+            pending = asyncio.ensure_future(self._write_summary(run_id))
+            self._summaries[run_id] = pending
+            pending.add_done_callback(lambda _: self._summaries.pop(run_id, None))
+        return await asyncio.shield(pending)  # a caller giving up doesn't stop it for the others
+
+    async def _write_summary(self, run_id: int) -> str:
+        with Session(get_engine()) as s:
+            run = s.get(AgentRun, run_id)
+            if run is None:
+                raise LookupError("Run not found")
+            if run.summary:
+                return run.summary
+            if not config.session_summaries_enabled():
+                raise ValueError("Session summaries are turned off.")
+            if not session_summaries.can_summarize(run):
+                raise ValueError("Only finished task sessions with a wrap-up get a summary.")
+            failed_at = self._summary_failed.get(run_id)
+            if failed_at is not None and time.monotonic() - failed_at < SUMMARY_RETRY_SECONDS:
+                raise RuntimeError("Writing this session's summary failed a moment ago; try again later.")
+            prompt = session_summaries.build_prompt(s.get(Task, run.task_id), session_summaries.session_runs(s, run))
+        try:
+            summary = await session_summaries.generate(prompt, self.client_factory)
+        except Exception:
+            self._summary_failed[run_id] = time.monotonic()
+            raise
+        self._summary_failed.pop(run_id, None)
+        self._update_run(run_id, summary=summary)
+        return summary
+
+    def _summarize_later(self, run_id: int) -> None:
+        """Write a finished task session's summary in the background, so it's there when the user looks."""
+        if not config.session_summaries_enabled():
+            return
+
+        async def write() -> None:
+            try:
+                await self.summarize_session(run_id)
+            except ValueError:
+                pass  # not a task session, or no wrap-up to summarize
+            except Exception:  # the task card falls back to the start of the wrap-up
+                log.warning("couldn't summarize the session ending in run %s", run_id, exc_info=True)
+
+        task = asyncio.create_task(write())
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+
     # ------------------------------------------------------------------ execution
 
     def _build_options(self, run: AgentRun, project: Project, task: Task | None, resume: str | None) -> ClaudeAgentOptions:
         async def can_use_tool(tool_name: str, tool_input: dict, _ctx: ToolPermissionContext):
             # Don't ask the user to approve a call that would fail anyway (e.g. settings agents may not change).
-            problem = precheck(tool_name, tool_input)
+            problem = precheck(tool_name, tool_input, run.id)
             if problem:
                 return PermissionResultDeny(message=problem)
             # Honour a mode switched mid-run even if the CLI still asks.
@@ -625,20 +705,30 @@ class RunManager:
         mercury_tools = MERCURY_TOOLS if organize_board else MERCURY_TOOLS - ORGANIZER_TASK_TOOLS
         if run.purpose != RunPurpose.work:
             mercury_tools -= SETTINGS_TOOLS  # organizers tidy the board or docs, nothing else
+        move_out_run = None
+        if project.scratch and run.purpose == RunPurpose.work:
+            move_out_run = MoveOutRun(run.id, lambda target_id: self._move_later.__setitem__(run.id, target_id))
+        else:
+            mercury_tools -= MOVE_OUT_TOOLS
         mcp_servers: dict[str, Any] = {
             MERCURY_SERVER: build_mercury_server(
-                project.id, organize_board=organize_board, settings=run.purpose == RunPurpose.work
+                project.id,
+                organize_board=organize_board,
+                settings=run.purpose == RunPurpose.work,
+                move_out_run=move_out_run,
             )
         }
         if run.purpose == RunPurpose.work:
-            cwd: str = project.repo_path  # type: ignore[assignment]  (checked in _execute)
+            cwd: str = run.cwd or project.repo_path  # type: ignore[assignment]  (checked in _execute)
+            if run.cwd and project.repo_path and run.cwd != project.repo_path:
+                options["add_dirs"] = [project.repo_path]
             browser = preferences.load().agent_browser
             if browser and not browser_tools.available():
                 log.warning("the agent browser is on but npx isn't on PATH, so run %s gets no browser", run.id)
                 browser = False
             if browser:
                 mcp_servers[browser_tools.SERVER_NAME] = browser_tools.server_config()
-            append = build_system_append(project, task, *task_family(task), browser=browser)
+            append = build_system_append(project, task, *task_family(task), browser=browser, cwd=run.cwd)
             system_prompt: Any = {"type": "preset", "preset": "claude_code", "append": append}
             allowed = sorted(mercury_tools)
         else:
@@ -682,10 +772,11 @@ class RunManager:
         try:
             if not project:
                 raise RuntimeError("This project no longer exists.")
-            if run.purpose == RunPurpose.work and not project.repo_path:
+            if run.purpose == RunPurpose.work and not (run.cwd or project.repo_path):
                 raise RuntimeError("This project has no local repository folder. Set one in project settings.")
             scratch.prepare_folder(project)
             personal.prepare_folder(project)
+            scratch.prepare_cwd(run.cwd)
             options = self._build_options(run, project, task, resume)
             client = self.client_factory(options)
             self._clients[run_id] = client
@@ -698,6 +789,7 @@ class RunManager:
             if final["status"] == RunStatus.succeeded:
                 self._set_task_status(run.task_id, TaskStatus.review, {TaskStatus.in_progress})
                 self._refresh_usage()
+                self._summarize_later(run_id)
         except asyncio.CancelledError:
             self._emit(run_id, "status", {"message": "Run cancelled."})
             self._update_run(run_id, status=RunStatus.cancelled, finished_at=utcnow())
@@ -713,6 +805,20 @@ class RunManager:
             self._inboxes.pop(run_id, None)
             for aid in self.pending_approvals(run_id):
                 self._approvals.pop(aid, None)
+            self._follow_move(run_id)
+
+    def _follow_move(self, run_id: int) -> None:
+        """A scratch conversation that moved its work to a project, itself included, goes there once it's done."""
+        target_id = self._move_later.pop(run_id, None)
+        if target_id is None:
+            return
+        try:
+            with Session(get_engine()) as s:
+                moved = move_out.move_own(s, run_id, target_id)
+            if moved:
+                self._update_run(run_id)  # tell whoever is watching where it went
+        except Exception:  # it stays in Scratch, where the user can move it again
+            log.exception("couldn't move the conversation ending in run %s", run_id)
 
     async def _receive(self, run: AgentRun, client: Any, inbox: _Inbox) -> dict[str, Any]:
         """Record the agent's turns until it has answered everything it was sent.

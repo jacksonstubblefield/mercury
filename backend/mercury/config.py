@@ -41,6 +41,17 @@ COMMIT_MESSAGE_MODEL = os.environ.get("MERCURY_COMMIT_MESSAGE_MODEL", "claude-ha
 # Model that writes the agent-facing summaries of docs.
 DOC_SUMMARY_MODEL = os.environ.get("MERCURY_DOC_SUMMARY_MODEL", "claude-haiku-5-5")
 
+# Model that writes the plain-language summary of a session shown on its task.
+SESSION_SUMMARY_MODEL = os.environ.get("MERCURY_SESSION_SUMMARY_MODEL", "claude-haiku-5-5")
+
+# Model that picks a task for the board's "I have some time" button.
+TASK_SUGGESTION_MODEL = os.environ.get("MERCURY_TASK_SUGGESTION_MODEL", "claude-haiku-5-5")
+
+
+def session_summaries_enabled() -> bool:
+    """Summaries of task sessions. MERCURY_SESSION_SUMMARIES=0 turns them off (tests do)."""
+    return os.environ.get("MERCURY_SESSION_SUMMARIES", "1") != "0"
+
 
 def embeddings_enabled() -> bool:
     """Meaning-based doc search with a local model. MERCURY_EMBEDDINGS=0 turns it off (tests do)."""

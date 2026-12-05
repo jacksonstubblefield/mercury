@@ -16,6 +16,7 @@ def make_client(tmp_path, monkeypatch):
     monkeypatch.setenv("MERCURY_FRONTEND_DIST", str(tmp_path / "no-dist"))
     monkeypatch.setenv("MERCURY_DOC_SUMMARIES", "0")  # tests drive SummaryWorker directly, with a fake
     monkeypatch.setenv("MERCURY_EMBEDDINGS", "0")  # tests install a fake embedder where they need one
+    monkeypatch.setenv("MERCURY_SESSION_SUMMARIES", "0")  # tests that want them turn them on, with a fake
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude-config"))  # never read the real ~/.claude
     db.reset_engine()
     clients: list[TestClient] = []

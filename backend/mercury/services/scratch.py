@@ -33,6 +33,12 @@ def prepare_folder(project: Project) -> None:
         default_folder().mkdir(parents=True, exist_ok=True)
 
 
+def prepare_cwd(cwd: str | None) -> None:
+    """The same for a session moved out of Scratch, which still runs in its folder (AgentRun.cwd)."""
+    if cwd == str(default_folder()):
+        default_folder().mkdir(parents=True, exist_ok=True)
+
+
 def ensure(session: Session) -> Project:
     """The Scratch project, created if this database doesn't have it yet."""
     project = session.exec(select(Project).where(Project.scratch)).first()

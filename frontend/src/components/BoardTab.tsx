@@ -2,7 +2,10 @@ import { useState } from "react";
 import { api } from "../api";
 import { useLoader } from "../hooks";
 import { taskRef } from "../refs";
-import { TASK_COLUMNS, type Project, type Task, type TaskStatus } from "../types";
+import { TASK_COLUMNS, type AgentRun, type Project, type Task, type TaskStatus } from "../types";
+import { ArchivedTasks } from "./ArchivedTasks";
+import { HaveTime } from "./HaveTime";
+import { TaskLinkContext, taskLinks } from "./Markdown";
 import { Organizer } from "./Organizer";
 import { TaskModal } from "./TaskModal";
 
@@ -11,16 +14,20 @@ interface Props {
   onRunAgent: (task: Task) => void;
   /** "open" (from a task's session list) opens the session per the session_open_scroll setting. */
   onOpenRun: (runId: number, scroll?: "run" | "open") => void;
+  /** Scratch only: a conversation about moving a task to a project was started. */
+  onMoveStarted: (run: AgentRun) => void;
   onChanged: () => void;
 }
 
-export function BoardTab({ project, onRunAgent, onOpenRun, onChanged }: Props) {
+export function BoardTab({ project, onRunAgent, onOpenRun, onMoveStarted, onChanged }: Props) {
   const tasks = useLoader(() => api.tasks(project.id), [project.id]);
   const [dragId, setDragId] = useState<number | null>(null);
   const [dropCol, setDropCol] = useState<TaskStatus | null>(null);
   const [openId, setOpenId] = useState<number | null>(null);
   const [drafts, setDrafts] = useState<Partial<Record<TaskStatus, string>>>({});
   const [showArchived, setShowArchived] = useState(false);
+  const [haveTime, setHaveTime] = useState(false);
+  const [view, setView] = useState<"board" | "archived">("board");
 
   const all = tasks.data ?? [];
   const byId = new Map(all.map((t) => [t.id, t]));
@@ -139,62 +146,102 @@ export function BoardTab({ project, onRunAgent, onOpenRun, onChanged }: Props) {
 
   return (
     <div className="board-wrap">
+      {/* Task refs (MER-12) in the organizer's summary open the task. */}
+      <TaskLinkContext.Provider value={taskLinks(project.key, all, (t) => setOpenId(t.id))}>
       <Organizer
         project={project}
         target="board"
         onChanged={reload}
         onOpenRun={onOpenRun}
-      />
-      <div className="board">
-        {TASK_COLUMNS.map((col) => {
-          const items = all
-            .filter((t) => t.status === col.status && !t.archived)
-            .sort((a, b) => a.position - b.position);
-          return (
-            <div
-              key={col.status}
-              className={`column ${dropCol === col.status ? "drop" : ""}`}
-              onDragOver={(e) => {
-                e.preventDefault();
-                setDropCol(col.status);
-              }}
-              onDragLeave={() => setDropCol(null)}
-              onDrop={(e) => {
-                e.preventDefault();
-                setDropCol(null);
-                if (dragId !== null) void moveTask(dragId, col.status, null);
-              }}
+        leading={
+          <div className="seg board-views">
+            <button className={view === "board" ? "active" : ""} onClick={() => setView("board")}>
+              Board
+            </button>
+            <button className={view === "archived" ? "active" : ""} onClick={() => setView("archived")}>
+              Archived <span className="faint">{archived.length}</span>
+            </button>
+          </div>
+        }
+        trailing={
+          view === "board" && (
+            <button
+              className="btn small"
+              aria-expanded={haveTime}
+              title="Say how long you have, and get one thing to work on"
+              onClick={() => setHaveTime(!haveTime)}
             >
-              <div className="column-head">
-                {col.label} <span className="badge">{items.length}</span>
-              </div>
-              <div className="column-body">
-                {items.map(card)}
-                <div className="add-task">
-                  <input
-                    placeholder="+ Add task"
-                    value={drafts[col.status] ?? ""}
-                    onChange={(e) => setDrafts((d) => ({ ...d, [col.status]: e.target.value }))}
-                    onKeyDown={(e) => e.key === "Enter" && void addTask(col.status)}
-                  />
+              I have some time
+            </button>
+          )
+        }
+      />
+      </TaskLinkContext.Provider>
+      {view === "board" && haveTime && (
+        <HaveTime
+          key={project.id}
+          projectId={project.id}
+          onOpenTask={(id) => {
+            setOpenId(id);
+            if (!byId.has(id)) void tasks.reload(); // made since the board was loaded
+          }}
+          onClose={() => setHaveTime(false)}
+        />
+      )}
+      {view === "archived" ? (
+        <ArchivedTasks project={project} archived={archived} byId={byId} onOpen={(t) => setOpenId(t.id)} />
+      ) : (
+        <div className="board">
+          {TASK_COLUMNS.map((col) => {
+            const items = all
+              .filter((t) => t.status === col.status && !t.archived)
+              .sort((a, b) => a.position - b.position);
+            return (
+              <div
+                key={col.status}
+                className={`column ${dropCol === col.status ? "drop" : ""}`}
+                onDragOver={(e) => {
+                  e.preventDefault();
+                  setDropCol(col.status);
+                }}
+                onDragLeave={() => setDropCol(null)}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  setDropCol(null);
+                  if (dragId !== null) void moveTask(dragId, col.status, null);
+                }}
+              >
+                <div className="column-head">
+                  {col.label} <span className="badge">{items.length}</span>
                 </div>
-                {col.status === "done" && archived.length > 0 && (
-                  <>
-                    <button
-                      className="btn small ghost archive-toggle"
-                      aria-expanded={showArchived}
-                      onClick={() => setShowArchived(!showArchived)}
-                    >
-                      {showArchived ? "Hide" : "Show"} {archived.length} archived
-                    </button>
-                    {showArchived && archived.map(card)}
-                  </>
-                )}
+                <div className="column-body">
+                  {items.map(card)}
+                  <div className="add-task">
+                    <input
+                      placeholder="+ Add task"
+                      value={drafts[col.status] ?? ""}
+                      onChange={(e) => setDrafts((d) => ({ ...d, [col.status]: e.target.value }))}
+                      onKeyDown={(e) => e.key === "Enter" && void addTask(col.status)}
+                    />
+                  </div>
+                  {col.status === "done" && archived.length > 0 && (
+                    <>
+                      <button
+                        className="btn small ghost archive-toggle"
+                        aria-expanded={showArchived}
+                        onClick={() => setShowArchived(!showArchived)}
+                      >
+                        {showArchived ? "Hide" : "Show"} {archived.length} archived
+                      </button>
+                      {showArchived && archived.map(card)}
+                    </>
+                  )}
+                </div>
               </div>
-            </div>
-          );
-        })}
-      </div>
+            );
+          })}
+        </div>
+      )}
 
       {openTask && (
         <TaskModal
@@ -203,6 +250,8 @@ export function BoardTab({ project, onRunAgent, onOpenRun, onChanged }: Props) {
           tasks={all}
           projectKey={project.key}
           canRunAgent={!!project.repo_path}
+          scratch={project.scratch}
+          onMoveStarted={onMoveStarted}
           onClose={() => setOpenId(null)}
           onSaved={() => {
             setOpenId(null);
@@ -213,6 +262,12 @@ export function BoardTab({ project, onRunAgent, onOpenRun, onChanged }: Props) {
           onRunAgent={(t) => {
             setOpenId(null);
             onRunAgent(t);
+          }}
+          onRunStarted={(run) => {
+            // Run now: go to the new session, as the New session form would.
+            setOpenId(null);
+            reload();
+            onOpenRun(run.id, "open");
           }}
           onOpenRun={(runId) => {
             setOpenId(null);

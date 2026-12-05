@@ -1,4 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "./api";
+import type { AgentRun } from "./types";
 
 /** Load data with a reload() handle. Keeps the last good value while reloading. */
 export function useLoader<T>(load: () => Promise<T>, deps: unknown[]) {
@@ -36,6 +38,30 @@ export function usePolling(reload: () => unknown, ms: number, active = true) {
     const id = window.setInterval(reload, ms);
     return () => window.clearInterval(id);
   }, [reload, ms, active]);
+}
+
+/**
+ * Mark a finished run seen, which takes its session off the sidebar's Sessions list. Pass null for nothing to mark.
+ * Only while the window has focus (retrying on focus): a run that finishes in the background should still show up.
+ */
+export function useMarkSeen(runId: number | null, onSeen: (run: AgentRun) => void) {
+  const seen = useRef(onSeen);
+  seen.current = onSeen;
+  useEffect(() => {
+    if (runId === null) return;
+    let sent = false;
+    const mark = () => {
+      if (sent || !document.hasFocus()) return;
+      sent = true;
+      api
+        .markSeen(runId)
+        .then((run) => seen.current(run))
+        .catch(() => (sent = false));
+    };
+    mark();
+    window.addEventListener("focus", mark);
+    return () => window.removeEventListener("focus", mark);
+  }, [runId]);
 }
 
 export function timeAgo(iso: string | null | undefined): string {

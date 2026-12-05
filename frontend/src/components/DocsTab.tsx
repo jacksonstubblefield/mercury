@@ -1,10 +1,11 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
-import type { Doc, DocCollection, DocKind, DocListItem, DocSearchHit, DocSearchStatus, DocStatus, Project } from "../types";
+import type { AgentRun, Doc, DocCollection, DocKind, DocListItem, DocSearchHit, DocSearchStatus, DocStatus, Project } from "../types";
 import { docRef } from "../refs";
-import { Markdown } from "./Markdown";
+import { DocLinkContext, Markdown, withoutDoc } from "./Markdown";
 import { MemoryImportModal } from "./MemoryImportModal";
+import { MoveOutButton } from "./MoveOutButton";
 import { Organizer } from "./Organizer";
 
 const MAX_LISTED = 300;
@@ -19,7 +20,21 @@ const STATUS_LABELS: Record<DocStatus, string> = {
 type Selection = { kind: "doc"; id: number } | { kind: "collection"; id: number } | null;
 type GroupKey = number | "unfiled";
 
-export function DocsTab({ project, onOpenRun }: { project: Project; onOpenRun: (runId: number) => void }) {
+export function DocsTab({
+  project,
+  onOpenRun,
+  onMoveStarted,
+  focusDoc = null,
+  onConsumeFocusDoc,
+}: {
+  project: Project;
+  onOpenRun: (runId: number) => void;
+  /** Scratch only: a conversation about moving a doc to a project was started. */
+  onMoveStarted: (run: AgentRun) => void;
+  /** Select this doc (a doc pop-up's "Open in Docs"), then call onConsumeFocusDoc. */
+  focusDoc?: number | null;
+  onConsumeFocusDoc?: () => void;
+}) {
   const docs = useLoader(() => api.docs(project.id), [project.id]);
   const cols = useLoader(() => api.collections(project.id), [project.id]);
   const [sel, setSel] = useState<Selection>(null);
@@ -50,6 +65,22 @@ export function DocsTab({ project, onOpenRun }: { project: Project; onOpenRun: (
   useEffect(() => {
     if (sel === null && collections.length === 0 && visible.length > 0) setSel({ kind: "doc", id: visible[0].id });
   }, [visible, collections.length, sel]);
+
+  // "Open in Docs" from a doc pop-up: select the doc and unfold the collections it's in.
+  useEffect(() => {
+    if (focusDoc === null || !docs.data || !cols.data) return;
+    const d = docs.data.find((x) => x.id === focusDoc);
+    if (d) {
+      const col = cols.data.find((c) => c.id === d.collection_id);
+      const open: GroupKey[] = col ? [col.id, ...(col.parent_id !== null ? [col.parent_id] : [])] : ["unfiled"];
+      setExpanded((s) => new Set([...s, ...open]));
+      if (RETIRED.includes(d.status)) setShowRetired(true);
+      setQuery("");
+      setSel({ kind: "doc", id: d.id });
+    }
+    onConsumeFocusDoc?.();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [focusDoc, docs.data, cols.data]);
 
   // Server-side search, debounced.
   useEffect(() => {
@@ -262,6 +293,11 @@ export function DocsTab({ project, onOpenRun }: { project: Project; onOpenRun: (
             return d ? docRef(project.key, d) : undefined;
           }}
           collections={collections}
+          moveOut={
+            project.scratch ? (
+              <MoveOutButton project={project} what={{ doc_id: sel.id }} onStarted={onMoveStarted} />
+            ) : undefined
+          }
           onSaved={onDocSaved}
           onOpen={(id) => setSel({ kind: "doc", id })}
           onDeleted={() => {
@@ -548,6 +584,7 @@ function DocPane({
   projectKey,
   refOf,
   collections,
+  moveOut,
   onSaved,
   onOpen,
   onDeleted,
@@ -556,6 +593,8 @@ function DocPane({
   projectKey: string;
   refOf: (docId: number) => string | undefined;
   collections: DocCollection[];
+  /** Scratch only: the Move to a project button. */
+  moveOut?: ReactNode;
   onSaved: (d: Doc) => void;
   onOpen: (id: number) => void;
   onDeleted: () => void;
@@ -569,6 +608,7 @@ function DocPane({
       projectKey={projectKey}
       refOf={refOf}
       collections={collections}
+      moveOut={moveOut}
       onSaved={(d) => {
         doc.setData(d);
         onSaved(d);
@@ -584,6 +624,7 @@ function DocEditor({
   projectKey,
   refOf,
   collections,
+  moveOut,
   onSaved,
   onOpen,
   onDeleted,
@@ -593,6 +634,8 @@ function DocEditor({
   /** "MER-D3" for another doc of the project, found by its id. */
   refOf: (docId: number) => string | undefined;
   collections: DocCollection[];
+  /** Scratch only: the Move to a project button. */
+  moveOut?: ReactNode;
   onSaved: (d: Doc) => void;
   onOpen: (id: number) => void;
   onDeleted: () => void;
@@ -604,6 +647,7 @@ function DocEditor({
   const timer = useRef<number | undefined>(undefined);
   const latest = useRef({ title, body });
   latest.current = { title, body };
+  const ownLinks = withoutDoc(useContext(DocLinkContext), doc.id);
 
   // Debounced autosave.
   useEffect(() => {
@@ -642,6 +686,7 @@ function DocEditor({
         <button className="btn small" onClick={() => change({ pinned: !doc.pinned })}>
           {doc.pinned ? "Unpin" : "Pin"}
         </button>
+        {moveOut}
         <button className="btn small danger" onClick={remove}>
           Delete
         </button>
@@ -703,7 +748,14 @@ function DocEditor({
         <textarea autoFocus value={body} onChange={(e) => setBody(e.target.value)} placeholder="Write in Markdown…" />
       ) : (
         <div className="card" style={{ flex: 1, overflow: "auto" }} onDoubleClick={() => setEditing(true)}>
-          {body ? <Markdown>{body}</Markdown> : <span className="faint">Empty doc. Double-click to edit.</span>}
+          {body ? (
+            // Refs to other docs (MER-D3) open them in a pop-up; the doc's own ref isn't a link.
+            <DocLinkContext.Provider value={ownLinks}>
+              <Markdown>{body}</Markdown>
+            </DocLinkContext.Provider>
+          ) : (
+            <span className="faint">Empty doc. Double-click to edit.</span>
+          )}
         </div>
       )}
     </div>

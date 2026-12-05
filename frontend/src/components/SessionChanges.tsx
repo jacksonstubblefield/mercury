@@ -4,6 +4,7 @@ import { timeAgo, useLoader, usePolling } from "../hooks";
 import type { AgentEvent, Project, ScmRepoStatus } from "../types";
 import { type DiffLine, DiffStat, DiffTable, diffStats, lineDiff, parseDiff } from "./Diff";
 import { Markdown } from "./Markdown";
+import { OpenInVSCode } from "./OpenInVSCode";
 
 // ------------------------------------------------------------------------- edits from agent events
 
@@ -139,6 +140,7 @@ export function EditCard({ name, input, result }: { name: string; input: Input; 
         >
           {shown}
         </a>{" "}
+        <OpenInVSCode variant="icon" path={d.path} folder={files?.repoPath ?? null} />
         {!failed && <DiffStat added={added} removed={removed} />}
         {d.note && !failed && <span className="faint"> · {d.note}</span>}
         {failed && <span className="error-text"> · failed, file unchanged</span>}
@@ -293,6 +295,11 @@ export function ChangesPanel({
                         ? "new"
                         : ""}
                 </span>
+                {!f.deleted && (
+                  <span className="scm-actions">
+                    <OpenInVSCode variant="icon" path={f.path} folder={repoPath} />
+                  </span>
+                )}
                 {!f.deleted && <DiffStat added={added} removed={removed} />}
               </li>
             );
@@ -310,6 +317,11 @@ export function ChangesPanel({
                   <li key={o.path} className={`scm-file ${selOther?.path === o.path ? "active" : ""}`} onClick={() => onSelect(o.abs)} title={o.path}>
                     <span className="scm-name">{name}</span>
                     <span className="scm-dir">{dir}</span>
+                    {o.status !== "D" && (
+                      <span className="scm-actions">
+                        <OpenInVSCode variant="icon" path={o.abs} folder={repoPath} />
+                      </span>
+                    )}
                     <span className="scm-letter">{o.status}</span>
                   </li>
                 );
@@ -380,6 +392,7 @@ function FileViewer({
       <div className="changes-viewer-head">
         <code title={path}>{shown}</code>
         <span className="spacer" />
+        {!deleted && <OpenInVSCode path={path} folder={project.repo_path} />}
         {mode === "file" && isMarkdown(path) && (
           <button className="btn small ghost" onClick={() => setRaw(!raw)}>
             {raw ? "Rendered" : "Source"}

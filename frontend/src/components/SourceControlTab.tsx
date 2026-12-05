@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useLoader, usePolling } from "../hooks";
 import { DiffTable, parseDiff } from "./Diff";
+import { OpenInVSCode } from "./OpenInVSCode";
 import type { DiffKind, Project, ScmFile, ScmRepoStatus, ScmStatus } from "../types";
 
 interface Selection {
@@ -260,6 +261,8 @@ export function SourceControlTab({ project }: { project: Project }) {
               selected={selected}
               onSelect={setSelected}
               disabled={busy !== null}
+              root={repo.root}
+              folder={project.repo_path}
               groupActions={[]}
               fileActions={(f) => [{ label: "+", title: "Mark resolved (stage)", run: () => stage([f.path]) }]}
             />
@@ -271,6 +274,8 @@ export function SourceControlTab({ project }: { project: Project }) {
               selected={selected}
               onSelect={setSelected}
               disabled={busy !== null}
+              root={repo.root}
+              folder={project.repo_path}
               groupActions={[{ label: "−", title: "Unstage all", run: () => unstage(null) }]}
               fileActions={(f) => [{ label: "−", title: "Unstage", run: () => unstage([f.path]) }]}
             />
@@ -281,6 +286,8 @@ export function SourceControlTab({ project }: { project: Project }) {
             selected={selected}
             onSelect={setSelected}
             disabled={busy !== null}
+            root={repo.root}
+            folder={project.repo_path}
             groupActions={
               changes.length
                 ? [
@@ -299,7 +306,7 @@ export function SourceControlTab({ project }: { project: Project }) {
         </div>
       </div>
 
-      <DiffView projectId={project.id} selection={selected} statusData={repo} />
+      <DiffView projectId={project.id} selection={selected} statusData={repo} folder={project.repo_path} />
     </div>
   );
 }
@@ -318,6 +325,10 @@ function FileGroup(props: {
   selected: Selection | null;
   onSelect: (s: Selection) => void;
   disabled: boolean;
+  /** The repository root, which the file paths are relative to. */
+  root: string;
+  /** The project's folder, for picking the VS Code window. */
+  folder: string | null;
   groupActions: Action[];
   fileActions: (f: KindedFile) => Action[];
   empty?: string;
@@ -359,6 +370,7 @@ function FileGroup(props: {
                       {a.label}
                     </button>
                   ))}
+                  {f.status !== "D" && <OpenInVSCode variant="icon" path={`${props.root}/${f.path}`} folder={props.folder} />}
                 </span>
                 <span className={`scm-letter ${LETTER_CLASS[f.status] ?? ""}`}>{f.status}</span>
               </li>
@@ -371,7 +383,17 @@ function FileGroup(props: {
   );
 }
 
-function DiffView({ projectId, selection, statusData }: { projectId: number; selection: Selection | null; statusData: ScmRepoStatus }) {
+function DiffView({
+  projectId,
+  selection,
+  statusData,
+  folder,
+}: {
+  projectId: number;
+  selection: Selection | null;
+  statusData: ScmRepoStatus;
+  folder: string | null;
+}) {
   const diff = useLoader(
     () => (selection ? api.scmDiff(projectId, selection.path, selection.kind, selection.orig_path) : Promise.resolve(null)),
     [projectId, selection?.path, selection?.kind, selection?.orig_path],
@@ -393,6 +415,8 @@ function DiffView({ projectId, selection, statusData }: { projectId: number; sel
       <div className="scm-diff-head">
         <code>{selection.orig_path ? `${selection.orig_path} → ${selection.path}` : selection.path}</code>
         <span className="faint">{KIND_LABEL[selection.kind]}</span>
+        <span className="spacer" />
+        <OpenInVSCode path={`${statusData.root}/${selection.path}`} folder={folder} />
       </div>
       <div className="scm-diff-body">
         {diff.error && <p className="error-text" style={{ padding: 12 }}>{diff.error}</p>}

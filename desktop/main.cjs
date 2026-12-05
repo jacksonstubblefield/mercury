@@ -11,6 +11,7 @@ const fs = require("node:fs");
 const net = require("node:net");
 const os = require("node:os");
 const path = require("node:path");
+const { openInVSCode } = require("./vscode.cjs");
 
 const ROOT = path.resolve(__dirname, "..");
 const DEV = process.argv.includes("--dev");
@@ -178,7 +179,6 @@ function createWindow() {
     closeSplash();
   });
   void mainWindow.loadURL(appUrl);
-  if (DEV) mainWindow.webContents.openDevTools({ mode: "detach" });
 }
 
 ipcMain.handle("mercury:pick-folder", async () => {
@@ -199,6 +199,9 @@ ipcMain.handle("mercury:pick-files", async () => {
 ipcMain.handle("mercury:open-external", async (_event, url) => {
   if (typeof url === "string" && /^https?:\/\//.test(url)) await shell.openExternal(url);
 });
+
+// Opens a changed file in VS Code (desktop/vscode.cjs checks the paths).
+ipcMain.handle("mercury:open-in-vscode", (_event, file, folder) => openInVSCode(file, folder));
 
 // Shown notifications, kept so their click handlers survive garbage collection, including once they've
 // moved to the Action Center (where "close" has already fired). Capped, oldest dropped first.

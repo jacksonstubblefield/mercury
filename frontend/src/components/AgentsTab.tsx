@@ -1,8 +1,8 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
-import { timeAgo, useLoader, usePolling } from "../hooks";
+import { timeAgo, useLoader, useMarkSeen, usePolling } from "../hooks";
 import { ACTIVE_STATUSES as ACTIVE, groupSessions, runLabel, type Session } from "../sessions";
-import { taskRef } from "../refs";
+import { taskPrompt, taskRef } from "../refs";
 import type {
   AgentEvent,
   AgentModel,
@@ -18,7 +18,9 @@ import { TASK_COLUMNS } from "../types";
 import { BUILT_IN_DEFAULT_MODE, MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, BUILT_IN_DEFAULT_MODEL, modelInfo, modelLabel } from "../agentModels";
 import { AttachButton } from "./AttachButton";
-import { Markdown } from "./Markdown";
+import { useSkillPicker } from "./SkillPicker";
+import { Markdown, TaskLinkContext, taskLinks } from "./Markdown";
+import { MoveOutButton } from "./MoveOutButton";
 import { ImageStrip, MessageImages, usePastedImages } from "./PastedImages";
 import { QUESTION_TOOL, QuestionCard } from "./QuestionCard";
 import { ChangesPanel, EditCard, FilesContext, type FileEdit, fileEditsFrom, isEditTool, pathKey } from "./SessionChanges";
@@ -115,11 +117,6 @@ function errorText(e: unknown) {
   return e instanceof Error ? e.message : String(e);
 }
 
-/** The prompt a session on a task starts with. */
-function taskPrompt(projectKey: string, task: Task) {
-  return `Complete task ${taskRef(projectKey, task)}: ${task.title}`;
-}
-
 // ------------------------------------------------------------------------- sessions
 
 /** `fresh`: a session just started here, which follows its output rather than opening per the setting. */
@@ -141,14 +138,25 @@ interface Props {
   initialTask: Task | null;
   onConsumeInitialTask: () => void;
   focus: FocusRequest | null;
-  /** Open the New session form for a task (as "Run agent" on the board does). */
+  /** Open the New session form for a task (as "Set up run…" on the board does). */
   onRunAgent: (task: Task) => void;
   /** Open the session containing a run. */
   onOpenRun: (runId: number) => void;
+  /** The session on screen moved to another project (out of Scratch). */
+  onMoved: (run: AgentRun) => void;
   onChanged: () => void;
 }
 
-export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, onRunAgent, onOpenRun, onChanged }: Props) {
+export function AgentsTab({
+  project,
+  initialTask,
+  onConsumeInitialTask,
+  focus,
+  onRunAgent,
+  onOpenRun,
+  onMoved,
+  onChanged,
+}: Props) {
   const runs = useLoader(() => api.runs(project.id), [project.id]);
   const tasks = useLoader(() => api.tasks(project.id), [project.id]);
   // Where a session opens. Sessions wait for it (it's a local read), so they don't open in one place and jump.
@@ -199,35 +207,41 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
     setView(pick ? { kind: "session", rootId: pick.rootId } : { kind: "new" });
   }, [view, runs.data, sessions, focusRunId]);
 
-  // "Run agent" from the board opens a new session for that task.
+  // "Set up run…" from the board opens the New session form for that task.
   useEffect(() => {
     if (initialTask) setView({ kind: "new" });
   }, [initialTask]);
 
   const current = view?.kind === "session" ? sessions.find((s) => s.rootId === view.rootId) : undefined;
 
+  // The session on screen is gone from the list: it was moved to a project, so follow it there.
+  const goneId = view?.kind === "session" && runs.data && !current ? view.rootId : null;
+  const moved = useRef(onMoved);
+  moved.current = onMoved;
+  const reloadRuns = runs.reload;
+  useEffect(() => {
+    if (goneId === null) return;
+    let live = true;
+    api
+      .run(goneId)
+      .then((run) => {
+        if (!live) return;
+        if (run.project_id !== project.id) moved.current(run);
+        else void reloadRuns(); // the list was loaded before this session started
+      })
+      .catch(() => live && setView(null));
+    return () => {
+      live = false;
+    };
+  }, [goneId, project.id, reloadRuns]);
+
   // Opening a finished session counts as seeing it, which takes it off the sidebar's Sessions list.
-  // Only while the window has focus: a session that finishes in the background should still show up.
   const unseenId = current && !ACTIVE.has(current.latest.status) && !current.latest.seen ? current.latest.id : null;
   const { setData: setRuns } = runs;
-  useEffect(() => {
-    if (unseenId === null) return;
-    let sent = false;
-    const mark = () => {
-      if (sent || !document.hasFocus()) return;
-      sent = true;
-      api
-        .markSeen(unseenId)
-        .then((run) => {
-          setRuns((prev) => prev?.map((r) => (r.id === run.id ? run : r)));
-          onChanged();
-        })
-        .catch(() => (sent = false));
-    };
-    mark();
-    window.addEventListener("focus", mark);
-    return () => window.removeEventListener("focus", mark);
-  }, [unseenId, setRuns, onChanged]);
+  useMarkSeen(unseenId, (run) => {
+    setRuns((prev) => prev?.map((r) => (r.id === run.id ? run : r)));
+    onChanged();
+  });
 
   const addRun = (run: AgentRun) => {
     runs.setData((prev) => [run, ...(prev ?? []).filter((r) => r.id !== run.id)]);
@@ -247,6 +261,14 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
     setJump({ runId, smooth: already, nonce: Date.now() });
   }
 
+  /** A conversation about moving something out of Scratch was started here: show it. */
+  function startedMove(run: AgentRun) {
+    setOpenTaskId(null);
+    setView({ kind: "session", rootId: run.id, fresh: true });
+    setJump(null);
+    addRun(run);
+  }
+
   const taskRefs = useMemo(
     () => new Map((tasks.data ?? []).map((t) => [t.id, taskRef(project.key, t)])),
     [tasks.data, project.key],
@@ -255,13 +277,16 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
   // ---- tasks the agent created ("spun off"), shown as cards in the transcript
   const [openTaskId, setOpenTaskId] = useState<number | null>(null);
   const openTask = openTaskId === null ? undefined : tasks.data?.find((t) => t.id === openTaskId);
+  const openTaskModal = (task: Task) => setOpenTaskId(task.id);
+  // Task refs (MER-12) in the transcript open the task too.
+  const links = taskLinks(project.key, tasks.data, openTaskModal);
   const spunOff: SpunOffTasks = {
     projectKey: project.key,
-    byRef: tasks.data ? new Map(tasks.data.map((t) => [taskRef(project.key, t), t])) : null,
+    byRef: links.byRef,
     canRun: !!project.repo_path,
     // Runs come newest first, so this is the newest session on the task.
     sessionFor: (taskId) => runs.data?.find((r) => r.task_id === taskId && r.purpose === "work"),
-    open: (task) => setOpenTaskId(task.id),
+    open: openTaskModal,
     // One press: the project's (else the app's) default model and permissions, and the user stays put.
     run: async (task) => addRun(await api.startRun(project.id, { prompt: taskPrompt(project.key, task), task_id: task.id })),
     openSession: onOpenRun,
@@ -307,6 +332,7 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
         />
       ) : current && prefsSettled ? (
         <SpunOffContext.Provider value={spunOff}>
+        <TaskLinkContext.Provider value={links}>
         <SessionView
           key={current.rootId}
           project={project}
@@ -323,8 +349,10 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
             void tasks.reload();
             onChanged();
           }}
+          onMoveStarted={startedMove}
           onChanged={refresh}
         />
+        </TaskLinkContext.Provider>
         </SpunOffContext.Provider>
       ) : (
         <div className="run-view empty">Loading…</div>
@@ -337,6 +365,8 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
           tasks={tasks.data ?? []}
           projectKey={project.key}
           canRunAgent={!!project.repo_path}
+          scratch={project.scratch}
+          onMoveStarted={startedMove}
           onClose={() => setOpenTaskId(null)}
           onSaved={() => {
             setOpenTaskId(null);
@@ -347,6 +377,13 @@ export function AgentsTab({ project, initialTask, onConsumeInitialTask, focus, o
           onRunAgent={(t) => {
             setOpenTaskId(null);
             onRunAgent(t);
+          }}
+          onRunStarted={(run) => {
+            setOpenTaskId(null);
+            setView({ kind: "session", rootId: run.id, fresh: true });
+            setJump(null);
+            addRun(run);
+            void tasks.reload();
           }}
           onOpenRun={(runId) => {
             setOpenTaskId(null);
@@ -442,6 +479,14 @@ function NewSession({
   const [busy, setBusy] = useState(false);
   const pasted = usePastedImages();
   const promptBox = useRef<HTMLTextAreaElement>(null);
+  const skills = useSkillPicker({
+    projectId: project.id,
+    textarea: promptBox,
+    text: prompt,
+    onChange: setPrompt,
+    disabled: !project.repo_path,
+    placement: "below",
+  });
 
   useEffect(() => {
     if (initialTask) {
@@ -535,27 +580,31 @@ function NewSession({
               : `Claude works directly in ${project.repo_path ?? "the project's repo"}.`}
         </p>
         {!project.repo_path && <p className="error-text">Set a local repo folder in project Settings first.</p>}
-        <textarea
-          ref={promptBox}
-          autoFocus
-          rows={5}
-          value={prompt}
-          onChange={(e) => setPrompt(e.target.value)}
-          placeholder={`What should Claude do? e.g. “${
-            project.scratch
-              ? "Write a script that renames my photos by date."
-              : project.kind === "personal"
-                ? "Break this down into tasks for the next few weeks."
-                : "Add a /health endpoint and a test for it."
-          }” Paste or drop screenshots here too.`}
-          onKeyDown={(e) => {
-            if (isSendKey(e)) {
-              e.preventDefault();
-              void start();
-            }
-          }}
-          {...pasted.handlers}
-        />
+        <div className="skill-anchor">
+          <textarea
+            ref={promptBox}
+            autoFocus
+            rows={5}
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            placeholder={`What should Claude do? e.g. “${
+              project.scratch
+                ? "Write a script that renames my photos by date."
+                : project.kind === "personal"
+                  ? "Break this down into tasks for the next few weeks."
+                  : "Add a /health endpoint and a test for it."
+            }” Paste or drop screenshots here too. Type / for skills.`}
+            onKeyDown={(e) => {
+              if (skills.onKeyDown(e)) return;
+              if (isSendKey(e)) {
+                e.preventDefault();
+                void start();
+              }
+            }}
+            {...pasted.handlers}
+          />
+          {skills.menu}
+        </div>
         <ImageStrip images={pasted.images} onRemove={pasted.remove} />
         {pasted.error && <p className="error-text">{pasted.error}</p>}
         <label>Linked task (its description and pictures are shared with the agent)</label>
@@ -613,6 +662,7 @@ function NewSession({
         {error && <p className="error-text">{error}</p>}
         <div className="row">
           <AttachButton textarea={promptBox} onChange={setPrompt} />
+          {skills.button}
           <span className="faint" style={{ fontSize: 12 }}>
             Enter to start · Shift+Enter for a new line · Paste screenshots
           </span>
@@ -655,6 +705,7 @@ function SessionView({
   jump,
   onSent,
   onTaskSaved,
+  onMoveStarted,
   onChanged,
 }: {
   project: Project;
@@ -666,6 +717,8 @@ function SessionView({
   jump: Jump | null;
   onSent: (run: AgentRun) => void;
   onTaskSaved: (task: Task) => void;
+  /** Scratch only: a conversation about moving this one to a project was started. */
+  onMoveStarted: (run: AgentRun) => void;
   onChanged: () => void;
 }) {
   // Live run state from each turn's stream; fresher than the polled list.
@@ -694,16 +747,17 @@ function SessionView({
       /* storage unavailable: the panel just won't remember */
     }
   };
+  const folder = latest.cwd ?? project.repo_path;
   const files = useMemo(
     () => ({
-      repoPath: project.repo_path,
+      repoPath: folder,
       openFile: (path: string) => {
         setSelectedFile(path);
         setPanelOpen(true);
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [project.repo_path],
+    [folder],
   );
 
   // Refresh the sidebar, board counts, etc. when the session changes state.
@@ -712,6 +766,12 @@ function SessionView({
     if (prevStatus.current !== null && prevStatus.current !== latest.status) onChanged();
     prevStatus.current = latest.status;
   }, [latest.status, onChanged]);
+
+  // A scratch session that moved itself to a project leaves this list: reload it, to follow the session there.
+  const movedAway = latest.project_id !== project.id;
+  useEffect(() => {
+    if (movedAway) onChanged();
+  }, [movedAway, onChanged]);
 
   // ---- scrolling: follow new output only while the user is at the bottom
   const scroller = useRef<HTMLDivElement>(null);
@@ -860,6 +920,9 @@ function SessionView({
               Mark Task as Done
             </button>
           )}
+          {project.scratch && !active && latest.purpose === "work" && (
+            <MoveOutButton project={project} what={{ run_id: latest.id }} onStarted={onMoveStarted} />
+          )}
           <button
             className={`btn small ${panelOpen ? "active" : ""}`}
             onClick={() => setPanelOpen(!panelOpen)}
@@ -970,6 +1033,14 @@ function Composer({
   const pasted = usePastedImages();
   const addImages = pasted.add;
   const composer = useRef<HTMLTextAreaElement>(null);
+  const skills = useSkillPicker({
+    projectId: latest.project_id,
+    textarea: composer,
+    text,
+    onChange: setText,
+    disabled: !active && !resumeFrom,
+    small: true,
+  });
   const shownMode = active ? latest.permission_mode : nextMode ?? latest.permission_mode;
   // Runs from before models could be chosen have none recorded; they ran on Opus 5.5.
   const sessionModel = latest.model ?? BUILT_IN_DEFAULT_MODEL;
@@ -1072,23 +1143,27 @@ function Composer({
           This session never started, so it can't be continued. Start a new session instead.
         </p>
       )}
-      <textarea
-        ref={composer}
-        rows={2}
-        value={text}
-        onChange={(e) => setText(e.target.value)}
-        disabled={!active && !resumeFrom}
-        placeholder={
-          canQueue ? "Queue another message…" : active ? "Claude is working… you can type your next message." : "Reply to Claude…"
-        }
-        onKeyDown={(e) => {
-          if (isSendKey(e)) {
-            e.preventDefault();
-            void send();
+      <div className="skill-anchor">
+        <textarea
+          ref={composer}
+          rows={2}
+          value={text}
+          onChange={(e) => setText(e.target.value)}
+          disabled={!active && !resumeFrom}
+          placeholder={
+            canQueue ? "Queue another message…" : active ? "Claude is working… you can type your next message." : "Reply to Claude…"
           }
-        }}
-        {...pasted.handlers}
-      />
+          onKeyDown={(e) => {
+            if (skills.onKeyDown(e)) return;
+            if (isSendKey(e)) {
+              e.preventDefault();
+              void send();
+            }
+          }}
+          {...pasted.handlers}
+        />
+        {skills.menu}
+      </div>
       <ImageStrip images={pasted.images} onRemove={pasted.remove} />
       <div className="row composer-row">
         <ModelSelect
@@ -1128,13 +1203,14 @@ function Composer({
         ) : (
           <span
             className="composer-status composer-hint faint"
-            title="Enter to send · Shift+Enter for a new line · Paste screenshots"
+            title="Enter to send · Shift+Enter for a new line · Paste screenshots · / for skills"
           >
             Enter to send · Shift+Enter for a new line · Paste screenshots
           </span>
         )}
         <div className="composer-actions">
           <AttachButton textarea={composer} onChange={setText} className="small" disabled={!active && !resumeFrom} />
+          {skills.button}
           {active && (
             <button className="btn small danger" onClick={() => void stop()}>
               ■ Stop
@@ -1210,11 +1286,19 @@ function useRunEvents(run: AgentRun, onRun: (run: AgentRun) => void) {
         retry = setTimeout(connect, Math.min(1000 * 2 ** (attempt - 1), 10_000));
       };
     };
-    connect();
+    // Connect on the next tick: React StrictMode (dev) mounts, unmounts and remounts right away,
+    // and this way the throwaway mount never opens a socket.
+    retry = setTimeout(connect, 0);
     return () => {
       disposed = true;
       clearTimeout(retry);
-      ws?.close();
+      // Closing a socket that's still connecting aborts it, and Vite's dev proxy then logs
+      // "ws proxy error: write ECONNABORTED" when the backend's replay arrives. Close it once open.
+      if (ws?.readyState === WebSocket.CONNECTING) {
+        const pending = ws;
+        pending.onmessage = null;
+        pending.onopen = () => pending.close();
+      } else ws?.close();
     };
   }, [run.id, live]);
 
@@ -1260,7 +1344,7 @@ function Turn({
   const unread = events.filter((e) => e.kind === "queued_message" && !read.has(e.payload.message_id));
 
   // The agent edited Mercury tasks while we watched: refresh task lists.
-  const taskToolIds = new Set(events.filter((e) => e.kind === "tool_use" && isTaskTool(e.payload.name)).map((e) => e.payload.id));
+  const taskToolIds = new Set(events.filter((e) => e.kind === "tool_use" && (isTaskTool(e.payload.name) || isMoveOutTool(e.payload.name))).map((e) => e.payload.id));
   const taskEdits = events.filter((e) => e.kind === "tool_result" && taskToolIds.has(e.payload.tool_use_id)).length;
   const seenTaskEdits = useRef(0);
   useEffect(() => {
@@ -1414,10 +1498,13 @@ function EventItem({
         if (!active) return <div className="ev-system">Question not answered · the run ended first</div>;
         return <QuestionCard runId={runId} approvalId={p.approval_id} input={p.input} />;
       }
+      // Once the run is over nothing is waiting for an answer (the backend has dropped it).
+      const unanswered = pending && !active;
       return (
-        <div className="ev-approval">
+        <div className={`ev-approval${unanswered ? " ended" : ""}`}>
           <div>
-            <b>Approval needed:</b> {toolLabel(p.tool_name)} {toolSummary(p.tool_name, p.input)}
+            <b>{unanswered ? "Approval requested:" : "Approval needed:"}</b> {toolLabel(p.tool_name)}{" "}
+            {toolSummary(p.tool_name, p.input)}
           </div>
           {isEditTool(p.tool_name) ? (
             <div style={{ marginTop: 6 }}>
@@ -1426,7 +1513,12 @@ function EventItem({
           ) : (
             <pre style={{ marginTop: 6, maxHeight: 200, overflow: "auto" }}>{JSON.stringify(p.input, null, 2)}</pre>
           )}
-          {pending && (
+          {unanswered && (
+            <div className="ev-system" style={{ marginTop: 8 }}>
+              Not answered · the run ended first
+            </div>
+          )}
+          {pending && active && (
             <div className="row" style={{ marginTop: 8 }}>
               <button className="btn primary small" onClick={() => void api.decide(runId, p.approval_id, true)}>
                 Allow
@@ -1565,7 +1657,7 @@ function CreatedTaskCard({ input, result }: { input: Record<string, any>; result
             <button className="btn small" onClick={() => ctx.open(task)} title={`Open ${ref}`}>
               Open
             </button>
-            {/* Same spot and look as Run agent, which turns into this once a session has started. */}
+            {/* Same spot and look as Run now, which turns into this once a session has started. */}
             {session ? (
               <button
                 className="btn primary small"
@@ -1583,7 +1675,7 @@ function CreatedTaskCard({ input, result }: { input: Record<string, any>; result
                   onClick={() => void run()}
                   title={`Start a session on ${ref} with your default model and permissions. You stay in this one.`}
                 >
-                  {starting ? "Starting…" : "▶ Run agent"}
+                  {starting ? "Starting…" : "▶ Run now"}
                 </button>
               )
             )}
@@ -1619,6 +1711,14 @@ const SETTINGS_TOOL_LABELS: Record<string, string> = {
   get_settings: "Read settings",
   update_settings: "Change settings",
 };
+/** Moving work out of Scratch. */
+const MOVE_OUT_TOOL_LABELS: Record<string, string> = {
+  list_projects: "List projects",
+  list_sessions: "List sessions",
+  read_session: "Read session",
+  create_project: "Create project",
+  move_to_project: "Move to project",
+};
 
 function isMercuryTool(name: string): boolean {
   return name?.startsWith(MERCURY_TOOL_PREFIX) ?? false;
@@ -1628,10 +1728,20 @@ function isTaskTool(name: string): boolean {
   return isMercuryTool(name) && name.slice(MERCURY_TOOL_PREFIX.length) in TASK_TOOL_LABELS;
 }
 
+function isMoveOutTool(name: string): boolean {
+  return isMercuryTool(name) && name.slice(MERCURY_TOOL_PREFIX.length) in MOVE_OUT_TOOL_LABELS;
+}
+
 function toolLabel(name: string): string {
   if (!isMercuryTool(name)) return name;
   const short = name.slice(MERCURY_TOOL_PREFIX.length);
-  return TASK_TOOL_LABELS[short] ?? DOC_TOOL_LABELS[short] ?? SETTINGS_TOOL_LABELS[short] ?? name;
+  return (
+    TASK_TOOL_LABELS[short] ??
+    DOC_TOOL_LABELS[short] ??
+    SETTINGS_TOOL_LABELS[short] ??
+    MOVE_OUT_TOOL_LABELS[short] ??
+    name
+  );
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1654,6 +1764,21 @@ function settingsToolSummary(input: Record<string, any>): string {
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
+function moveOutToolSummary(input: Record<string, any>): string {
+  if (input.name) return String(input.name);
+  if (input.session != null) return `session ${input.session}`;
+  if (!input.project) return "";
+  const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : v == null ? [] : [v]);
+  const what = [
+    ...list(input.tasks),
+    ...list(input.docs),
+    ...list(input.sessions).map((s) => `session ${s}`),
+    ...(input.include_this_session ? ["this session"] : []),
+  ];
+  return `${what.join(", ")} → ${input.project}`;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
 function docToolSummary(input: Record<string, any>): string {
   const parts: string[] = [];
   if (input.doc_id != null) parts.push(`doc ${input.doc_id}`);
@@ -1673,6 +1798,7 @@ function toolSummary(name: string, input: Record<string, any>): string {
   if (!input) return "";
   if (isTaskTool(name)) return taskToolSummary(input);
   if (name === `${MERCURY_TOOL_PREFIX}update_settings`) return settingsToolSummary(input);
+  if (isMoveOutTool(name)) return moveOutToolSummary(input);
   if (isMercuryTool(name)) return docToolSummary(input);
   const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.description ?? input.query;
   if (typeof v !== "string") return "";

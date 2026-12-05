@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld("mercury", {
   pickFolder: () => ipcRenderer.invoke("mercury:pick-folder"),
   pickFiles: () => ipcRenderer.invoke("mercury:pick-files"),
   openExternal: (url) => ipcRenderer.invoke("mercury:open-external", url),
+  openInVSCode: (file, folder) => ipcRenderer.invoke("mercury:open-in-vscode", file, folder),
   // Agent session notifications: show one, and hear when the user clicks one.
   notify: (n) => ipcRenderer.send("mercury:notify", n),
   onOpenRun: (callback) => {

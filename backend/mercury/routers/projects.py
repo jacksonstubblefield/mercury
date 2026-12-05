@@ -11,14 +11,14 @@ from ..models import (
     AgentRun,
     Project,
     ProjectCreate,
-    ProjectKind,
+    ProjectOrder,
     ProjectRead,
     ProjectUpdate,
     Task,
     TaskStatus,
     utcnow,
 )
-from ..services import attachments, gitinfo, personal, refs, scratch
+from ..services import attachments, gitinfo, personal, projects, refs, scratch
 from .deps import SessionDep, get_project_or_404
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -34,14 +34,6 @@ def _to_read(session, project: Project) -> ProjectRead:
         .where(AgentRun.project_id == project.id, AgentRun.status.in_(list(ACTIVE_RUN_STATUSES)))
     ).one()
     return ProjectRead(**project.model_dump(), open_tasks=open_tasks, active_runs=active_runs)
-
-
-def _detect_github_repo(project: Project) -> None:
-    if project.kind == ProjectKind.code and project.repo_path and not project.github_repo:
-        try:
-            project.github_repo = gitinfo.repo_summary(project.repo_path, commit_limit=0)["github_repo"]
-        except gitinfo.GitError:
-            pass
 
 
 def _check_key(session, raw, project_id: int | None = None) -> str:
@@ -62,22 +54,32 @@ def suggest_key(name: str, session: SessionDep):
 
 @router.get("", response_model=list[ProjectRead])
 def list_projects(session: SessionDep):
-    projects = session.exec(select(Project).order_by(Project.status, Project.name)).all()
-    return [_to_read(session, p) for p in projects]
+    return [_to_read(session, p) for p in _ordered(session)]
+
+
+def _ordered(session) -> list[Project]:
+    return list(session.exec(select(Project).order_by(Project.position, Project.name, Project.id)).all())
+
+
+@router.put("/order", response_model=list[ProjectRead])
+def reorder_projects(body: ProjectOrder, session: SessionDep):
+    """Put the projects in `ids` first, in that order; the rest follow in their current order."""
+    current = _ordered(session)
+    by_id = {p.id: p for p in current}
+    first = [by_id[i] for i in dict.fromkeys(body.ids) if i in by_id]
+    seen = {p.id for p in first}
+    for pos, project in enumerate(first + [p for p in current if p.id not in seen]):
+        if project.position != pos:
+            project.position = pos
+            session.add(project)
+    session.commit()
+    return [_to_read(session, p) for p in _ordered(session)]
 
 
 @router.post("", response_model=ProjectRead, status_code=201)
 def create_project(body: ProjectCreate, session: SessionDep):
     key = _check_key(session, body.key) if body.key else None  # None: refs generates one
-    project = Project.model_validate(body.model_dump(exclude={"key"}), update={"key": key})
-    _detect_github_repo(project)
-    session.add(project)
-    session.flush()  # personal projects' folders are named by id
-    personal.assign_folder(project)
-    personal.prepare_folder(project)
-    session.commit()
-    session.refresh(project)
-    return _to_read(session, project)
+    return _to_read(session, projects.create(session, body.model_copy(update={"key": key})))
 
 
 @router.get("/{project_id}", response_model=ProjectRead)
@@ -105,7 +107,7 @@ def update_project(project_id: int, body: ProjectUpdate, session: SessionDep):
         personal.assign_folder(project)  # blank means Mercury's own folder, as for Scratch
         personal.prepare_folder(project)
     if not project.scratch:  # its folder may sit inside some unrelated checkout (e.g. a home-folder repo)
-        _detect_github_repo(project)
+        projects.detect_github_repo(project)
     project.updated_at = utcnow()
     session.add(project)
     session.commit()

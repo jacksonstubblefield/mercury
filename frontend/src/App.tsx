@@ -74,6 +74,13 @@ export default function App() {
           setOpenSession(null);
         }}
         onNew={() => setCreating(true)}
+        onReorder={(ids) => {
+          const list = projects.data ?? [];
+          const byId = new Map(list.map((p) => [p.id, p]));
+          // Optimistic, then the server's list (which also covers anything not in ids).
+          projects.setData([...ids.map((id) => byId.get(id)!).filter(Boolean), ...list.filter((p) => !ids.includes(p.id))]);
+          api.reorderProjects(ids).then(projects.setData, () => void reloadProjects());
+        }}
         page={page}
         onOpenPage={setPage}
         sessions={attention.data ?? []}
@@ -95,6 +102,7 @@ export default function App() {
             key={selected.id}
             project={selected}
             onChanged={onChanged}
+            onOpenElsewhere={openRun}
             openSession={openSession?.projectId === selected.id ? openSession : null}
           />
         ) : (

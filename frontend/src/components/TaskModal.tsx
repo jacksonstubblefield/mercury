@@ -1,11 +1,20 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { api, openExternal } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
-import { ACTIVE_STATUSES, groupSessions, plainExcerpt, runLabel, sessionCost, sessionSummary, type Session } from "../sessions";
-import { taskRef } from "../refs";
+import {
+  ACTIVE_STATUSES,
+  groupSessions,
+  plainExcerpt,
+  runLabel,
+  runNeedingSummary,
+  sessionCost,
+  sessionSummary,
+  type Session,
+} from "../sessions";
+import { taskPrompt, taskRef } from "../refs";
 import { ancestorsOf, descendantIds, subtasksOf } from "../taskTree";
-import { TASK_COLUMNS, type Task, type TaskPriority, type TaskStatus } from "../types";
-import { Markdown } from "./Markdown";
+import { TASK_COLUMNS, type AgentRun, type Task, type TaskPriority, type TaskStatus } from "../types";
+import { Markdown, TaskLinkContext, taskLinks } from "./Markdown";
 import { ImageStrip, MAX_IMAGES, MessageImages, usePastedImages } from "./PastedImages";
 
 const COLUMN_LABEL = new Map(TASK_COLUMNS.map((c) => [c.status, c.label]));
@@ -16,13 +25,20 @@ interface Props {
   tasks: Task[];
   projectKey: string;
   canRunAgent: boolean;
+  /** The task is in Scratch, so it can be moved to a project. */
+  scratch: boolean;
+  /** A conversation about moving the task to a project was started. */
+  onMoveStarted: (run: AgentRun) => void;
   onClose: () => void;
   onSaved: () => void;
   /** A subtask was added, or this task was saved before opening another one. */
   onTasksChanged: () => void;
   /** Show another task (a parent or subtask) in this modal's place. */
   onOpenTask: (task: Task) => void;
+  /** "Set up run…": open the New session form for the task, to add context or pick a model first. */
   onRunAgent: (task: Task) => void;
+  /** "Run now" started a session on the task with the default model and permissions. */
+  onRunStarted: (run: AgentRun) => void;
   onOpenRun: (runId: number) => void;
 }
 
@@ -31,11 +47,14 @@ export function TaskModal({
   tasks,
   projectKey,
   canRunAgent,
+  scratch,
+  onMoveStarted,
   onClose,
   onSaved,
   onTasksChanged,
   onOpenTask,
   onRunAgent,
+  onRunStarted,
   onOpenRun,
 }: Props) {
   const [title, setTitle] = useState(task.title);
@@ -51,6 +70,8 @@ export function TaskModal({
   const fileInput = useRef<HTMLInputElement>(null);
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [starting, setStarting] = useState(false);
+  const [runError, setRunError] = useState<string | null>(null);
   const imagesChanged = kept.join() !== (task.images ?? []).join();
   const dirty =
     title !== task.title ||
@@ -72,6 +93,18 @@ export function TaskModal({
   const runs = useLoader(() => api.runs(task.project_id, task.id), [task.project_id, task.id]);
   const sessions = useMemo(() => groupSessions(runs.data ?? []), [runs.data]);
   usePolling(runs.reload, 3000, sessions.some((s) => ACTIVE_STATUSES.has(s.latest.status)));
+
+  // Finished sessions get a plain-language summary in the background. Ask for any still missing (older
+  // sessions, or one that just finished), once per run while the task is open; the wrap-up shows meanwhile.
+  const askedSummary = useRef(new Set<number>());
+  useEffect(() => {
+    const missing = sessions.map(runNeedingSummary).filter((r) => r != null && !askedSummary.current.has(r.id));
+    if (!missing.length) return;
+    for (const r of missing) askedSummary.current.add(r!.id);
+    void Promise.allSettled(missing.map((r) => api.summarizeRun(r!.id))).then((results) => {
+      if (results.some((r) => r.status === "fulfilled")) runs.reload();
+    });
+  }, [sessions, runs.reload]);
 
   /** Saves the task; null (with the error shown) if that failed. */
   async function save(): Promise<Task | null> {
@@ -96,6 +129,34 @@ export function TaskModal({
       return null;
     } finally {
       setSaving(false);
+    }
+  }
+
+  /** One press: save, then start a session on the task with the project's (else the app's) defaults. */
+  async function runNow() {
+    const saved = await save();
+    if (!saved) return;
+    setStarting(true);
+    setRunError(null);
+    try {
+      onRunStarted(await api.startRun(saved.project_id, { prompt: taskPrompt(projectKey, saved), task_id: saved.id }));
+    } catch (e) {
+      setRunError(e instanceof Error ? e.message : String(e));
+      setStarting(false);
+    }
+  }
+
+  /** Scratch only: save, then start a conversation about moving the task to a project. */
+  async function moveOut() {
+    const saved = await save();
+    if (!saved) return;
+    setStarting(true);
+    setRunError(null);
+    try {
+      onMoveStarted(await api.moveOut(saved.project_id, { task_id: saved.id }));
+    } catch (e) {
+      setRunError(e instanceof Error ? e.message : String(e));
+      setStarting(false);
     }
   }
 
@@ -135,7 +196,15 @@ export function TaskModal({
     onSaved();
   }
 
+  // Other tasks' refs (MER-12) in the description and session summaries open them here.
+  const links = taskLinks(
+    projectKey,
+    tasks.filter((t) => t.id !== task.id),
+    (t) => void openTask(t),
+  );
+
   return (
+    <TaskLinkContext.Provider value={links}>
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       {/* Screenshots can be pasted or dropped anywhere in the modal. */}
       <div className="modal" {...pasted.handlers}>
@@ -293,23 +362,52 @@ export function TaskModal({
         )}
         {runs.error && <p className="error-text">Couldn't load this task's agent sessions: {runs.error}</p>}
         {error && <p className="error-text">Couldn't save: {error}</p>}
+        {runError && <p className="error-text">Couldn't start a session: {runError}</p>}
 
         <div className="modal-actions">
           <button className="btn danger" onClick={remove}>
             Delete
           </button>
+          {scratch && (
+            <button
+              className="btn"
+              disabled={!title.trim() || saving || starting}
+              title="Start a conversation that helps move this task, and what goes with it, out of Scratch"
+              onClick={() => void moveOut()}
+            >
+              Move to a project
+            </button>
+          )}
           <span className="spacer" />
-          <button
-            className="btn"
-            disabled={!canRunAgent || saving}
-            title={canRunAgent ? "Hand this task to a Claude agent" : "Set a local repo folder in project settings first"}
-            onClick={async () => {
-              const saved = await save();
-              if (saved) onRunAgent(saved);
-            }}
-          >
-            ▶ Run agent
-          </button>
+          <div className="btn-pair" role="group" aria-label="Hand this task to a Claude agent">
+            <button
+              className="btn"
+              disabled={!canRunAgent || saving || starting}
+              title={
+                canRunAgent
+                  ? "Start a session on this task now, with your default model and permissions"
+                  : "Set a local repo folder in project settings first"
+              }
+              onClick={() => void runNow()}
+            >
+              {starting ? "Starting…" : "▶ Run now"}
+            </button>
+            <button
+              className="btn"
+              disabled={!canRunAgent || saving || starting}
+              title={
+                canRunAgent
+                  ? "Open the New session form first: add context, files or pictures, or pick a model"
+                  : "Set a local repo folder in project settings first"
+              }
+              onClick={async () => {
+                const saved = await save();
+                if (saved) onRunAgent(saved);
+              }}
+            >
+              Set up run…
+            </button>
+          </div>
           <button className="btn" onClick={onClose}>
             Cancel
           </button>
@@ -325,6 +423,7 @@ export function TaskModal({
         </div>
       </div>
     </div>
+    </TaskLinkContext.Provider>
   );
 }
 
@@ -356,13 +455,15 @@ function TaskSession({
   const cost = sessionCost(session);
   const summary = sessionSummary(session);
   const active = ACTIVE_STATUSES.has(latest.status);
-  // "Run agent" seeds every session with the same prompt; only show prompts the user actually wrote.
+  // Run now and Set up run… seed every session with the same prompt; only show prompts the user actually wrote.
   // (Sessions from before per-project ids were seeded with "Complete task T-<global id>:".)
   const seeded = [`Complete task ${taskRef(projectKey, task)}:`, `Complete task T-${task.id}:`];
   const opener = seeded.some((p) => runs[0].prompt.startsWith(p)) ? null : runLabel(runs[0]) || null;
   const followUps = runs.length - 1;
-  const excerpt = summary.kind === "none" ? "" : plainExcerpt(summary.text);
-  const truncated = summary.kind !== "none" && excerpt !== summary.text.replace(/\s+/g, " ").trim();
+  // Mercury's plain-language summary when it has one, else the start of the agent's own wrap-up.
+  const excerpt = summary.kind === "none" ? "" : (summary.headline ?? plainExcerpt(summary.text));
+  const truncated =
+    summary.kind !== "none" && (summary.headline != null || excerpt !== summary.text.replace(/\s+/g, " ").trim());
 
   return (
     <div
@@ -390,7 +491,19 @@ function TaskSession({
       )}
       {!active && summary.kind !== "none" && (
         <div className={`task-session-summary ${summary.kind === "error" ? "error-text" : ""}`}>
-          {expanded ? <Markdown>{summary.text}</Markdown> : excerpt}
+          {expanded ? (
+            <>
+              {summary.headline && (
+                <>
+                  <p className="task-session-headline">{summary.headline}</p>
+                  <div className="faint task-session-wrapup">Claude's wrap-up</div>
+                </>
+              )}
+              <Markdown>{summary.text}</Markdown>
+            </>
+          ) : (
+            excerpt
+          )}
           {truncated && (
             <button
               className="btn small ghost task-session-more"

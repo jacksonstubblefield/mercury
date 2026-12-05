@@ -13,6 +13,9 @@ the run's project, so an agent can't touch other projects:
 - Settings (Mercury's app-wide settings, in work runs only): get_settings is always
   allowed; update_settings goes through the approval rules like delete_doc. Both
   also respect the user's Settings > Agent access (services/preferences.py).
+- Moving out (in Scratch's work runs only, services/move_out.py): list_projects, list_sessions and
+  read_session are always allowed; create_project and move_to_project go through the approval
+  rules. They're the exception to the project scope: they hand Scratch's work to a project.
 - Appearance (in work runs only, services/themes.py): get_appearance is always allowed;
   create_theme, update_theme, delete_theme and set_appearance go through the approval
   rules. System themes can't be changed or deleted. Agent access applies here too.
@@ -22,7 +25,8 @@ from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any
+from dataclasses import dataclass
+from typing import Any, Callable
 
 from claude_agent_sdk import SdkMcpTool, ToolAnnotations, create_sdk_mcp_server, tool
 from sqlmodel import Session, func, select
@@ -36,13 +40,14 @@ from ..models import (
     DocKind,
     DocOrigin,
     DocStatus,
+    Project,
     Task,
     TaskPriority,
     TaskStatus,
     utcnow,
 )
 from . import appearance as appearance_store
-from . import attachments, doc_collections, doc_store, preferences, refs, task_tree, themes
+from . import attachments, doc_collections, doc_store, move_out, preferences, refs, task_tree, themes
 
 SERVER_NAME = "mercury"
 TASK_TOOL_NAMES = ("list_tasks", "create_task", "update_task", "view_task_images")
@@ -63,8 +68,11 @@ DOC_TOOL_NAMES = (
 APPEARANCE_CHANGE_TOOL_NAMES = ("create_theme", "update_theme", "delete_theme", "set_appearance")
 # Only in work runs.
 SETTINGS_TOOL_NAMES = ("get_settings", "update_settings", "get_appearance", *APPEARANCE_CHANGE_TOOL_NAMES)
+MOVE_OUT_CHANGE_TOOL_NAMES = ("create_project", "move_to_project")
+# Only in Scratch's work runs.
+MOVE_OUT_TOOL_NAMES = ("list_projects", "list_sessions", "read_session", *MOVE_OUT_CHANGE_TOOL_NAMES)
 # Tools that go through Mercury's normal approval rules instead of always being allowed.
-ASK_TOOL_NAMES = ("delete_doc", "update_settings", *APPEARANCE_CHANGE_TOOL_NAMES)
+ASK_TOOL_NAMES = ("delete_doc", "update_settings", *APPEARANCE_CHANGE_TOOL_NAMES, *MOVE_OUT_CHANGE_TOOL_NAMES)
 
 
 def qualified(name: str) -> str:
@@ -73,11 +81,13 @@ def qualified(name: str) -> str:
 
 
 QUALIFIED_TOOL_NAMES = frozenset(
-    qualified(n) for n in TASK_TOOL_NAMES + ORGANIZER_TASK_TOOL_NAMES + DOC_TOOL_NAMES + SETTINGS_TOOL_NAMES
+    qualified(n)
+    for n in TASK_TOOL_NAMES + ORGANIZER_TASK_TOOL_NAMES + DOC_TOOL_NAMES + SETTINGS_TOOL_NAMES + MOVE_OUT_TOOL_NAMES
 )
 PREAPPROVED_TOOL_NAMES = QUALIFIED_TOOL_NAMES - {qualified(n) for n in ASK_TOOL_NAMES}
 ORGANIZER_TASK_TOOLS = frozenset(qualified(n) for n in ORGANIZER_TASK_TOOL_NAMES)
 SETTINGS_TOOLS = frozenset(qualified(n) for n in SETTINGS_TOOL_NAMES)
+MOVE_OUT_TOOLS = frozenset(qualified(n) for n in MOVE_OUT_TOOL_NAMES)
 
 MAX_LISTED_DESCRIPTION = 400
 MAX_MERGED_TASKS = 20
@@ -992,13 +1002,22 @@ def build_doc_tools(project_id: int) -> list[SdkMcpTool[Any]]:
 # --------------------------------------------------------------------------- settings
 
 
-def precheck(tool_name: str, tool_input: dict[str, Any]) -> str | None:
+def precheck(tool_name: str, tool_input: dict[str, Any], run_id: int | None = None) -> str | None:
     """Why a Mercury tool call would fail anyway, or None. Checked before asking the user to approve it."""
     if tool_name == qualified("update_settings"):
         return preferences.change_problem(tool_input.get("changes"), by_agent=True)
     for name in APPEARANCE_CHANGE_TOOL_NAMES:
         if tool_name == qualified(name):
             return appearance_problem(name, tool_input)
+    try:
+        if tool_name == qualified("create_project"):
+            with Session(get_engine()) as s:
+                move_out.check_new_project(s, tool_input)
+        elif tool_name == qualified("move_to_project"):
+            with Session(get_engine()) as s:
+                move_out.plan(s, _move_args(tool_input, run_id), run_id)
+    except move_out.MoveError as exc:
+        return str(exc)
     return None
 
 
@@ -1246,10 +1265,195 @@ def build_appearance_tools() -> list[SdkMcpTool[Any]]:
     return [get_appearance, create_theme, update_theme, delete_theme, set_appearance]
 
 
-def build_mercury_server(project_id: int, organize_board: bool = False, settings: bool = False):
+@dataclass
+class MoveOutRun:
+    """The scratch run that's moving things, and how to have its own conversation follow once it ends."""
+
+    run_id: int
+    move_when_done: Callable[[int], None]  # takes the project's id
+
+
+def _move_args(args: dict[str, Any], run_id: int | None) -> dict[str, Any]:
+    """include_this_session saves the agent from having to know its own session's id."""
+    if not args.get("include_this_session") or run_id is None:
+        return args
+    sessions = args.get("sessions") or []
+    return {**args, "sessions": [*(sessions if isinstance(sessions, list) else [sessions]), run_id]}
+
+
+def build_move_out_tools(project_id: int, run: MoveOutRun) -> list[SdkMcpTool[Any]]:
+    """Tools for moving work out of Scratch and into a project (services/move_out.py)."""
+
+    @tool(
+        "list_projects",
+        "List the user's projects, as places Scratch's work could move to: key, name, kind, description, folder, "
+        "how many tasks and docs each has, and its doc collections.",
+        {"type": "object", "properties": {}},
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def list_projects(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            rows = s.exec(select(Project).order_by(Project.position, Project.name)).all()
+            return _ok(
+                [
+                    {
+                        "key": p.key,
+                        "name": p.name,
+                        "kind": p.kind.value,
+                        "status": p.status.value,
+                        "description": p.description,
+                        "folder": p.repo_path,
+                        "tasks": s.exec(select(func.count()).select_from(Task).where(Task.project_id == p.id)).one(),
+                        "docs": s.exec(select(func.count()).select_from(Doc).where(Doc.project_id == p.id)).one(),
+                        "collections": [
+                            {"id": cid, "name": path} for cid, path in doc_collections.paths(s, p.id).items()
+                        ],
+                    }
+                    for p in rows
+                    if not p.scratch
+                ]
+            )
+
+    @tool(
+        "list_sessions",
+        "List Scratch's conversations with agents (this one included), newest first: id, opening message, status, "
+        "linked task and the start of the last reply.",
+        {"type": "object", "properties": {}},
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def list_sessions(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            return _ok(move_out.sessions(s, project_id))
+
+    @tool(
+        "read_session",
+        "Read one of Scratch's conversations: what the user and Claude said, and which files it edited (no tool "
+        "output). A long one is cut to its end; pass start=true for its beginning.",
+        {
+            "type": "object",
+            "properties": {
+                "session": {"type": "integer", "description": "The session's id, from list_sessions."},
+                "start": {"type": "boolean", "description": "Read the beginning of a long one instead of the end."},
+            },
+            "required": ["session"],
+        },
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def read_session(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            try:
+                found = move_out.find_session(s, project_id, args.get("session"))
+            except move_out.MoveError as exc:
+                return _error(str(exc))
+            text = move_out.transcript(s, move_out.chain_of(s, found))
+        if len(text) > READ_LIMIT_CHARS:
+            if args.get("start"):
+                text = text[:READ_LIMIT_CHARS] + "\n[the rest is cut]"
+            else:
+                text = "[the beginning is cut; pass start=true to read it]\n" + text[-READ_LIMIT_CHARS:]
+        return {"content": [{"type": "text", "text": text}]}
+
+    @tool(
+        "create_project",
+        "Create a project for work that has outgrown Scratch. Only once the user has agreed to it, its name and its "
+        "folder. Unless the run is in full-auto mode, the user approves it.",
+        {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "kind": {
+                    "type": "string",
+                    "enum": ["code", "personal"],
+                    "description": "code: a codebase, with git. personal: something in the user's life (board, docs and "
+                    "sessions only). Default: code.",
+                },
+                "description": {"type": "string", "description": "One plain sentence on what it is."},
+                "key": {
+                    "type": "string",
+                    "description": "2-4 letters or digits, the prefix of its task and doc ids. Default: made from the name.",
+                },
+                "folder": {
+                    "type": "string",
+                    "description": "Full path of an existing folder its agents work in. A personal project gets one of "
+                    "its own when you leave this out; a coding project needs one before agents can work in it.",
+                },
+            },
+            "required": ["name"],
+        },
+    )
+    async def create_project(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            try:
+                p = move_out.create_project(s, args)
+            except move_out.MoveError as exc:
+                return _error(f"{exc} Nothing was created.")
+            return _ok(
+                {"key": p.key, "name": p.name, "kind": p.kind.value, "folder": p.repo_path, "github": p.github_repo}
+            )
+
+    @tool(
+        "move_to_project",
+        "Move tasks, docs and conversations out of Scratch into a project. Only once the user has agreed to what goes "
+        "where. Tasks take their subtasks and the conversations linked to them along. Everything gets new ids there "
+        "(returned), and mentions of the old ids in tasks and docs are updated. Moves all of it or nothing. Files "
+        "aren't moved. Unless the run is in full-auto mode, the user approves it.",
+        {
+            "type": "object",
+            "properties": {
+                "project": {"type": "string", "description": "The project's key (e.g. TRL) or name."},
+                "tasks": {
+                    "type": "array",
+                    "items": {"type": ["string", "integer"]},
+                    "description": "Task ids, e.g. SCR-4.",
+                },
+                "docs": {
+                    "type": "array",
+                    "items": {"type": ["string", "integer"]},
+                    "description": "Doc ids, e.g. SCR-D2.",
+                },
+                "sessions": {
+                    "type": "array",
+                    "items": {"type": "integer"},
+                    "description": "Conversations, by their ids from list_sessions.",
+                },
+                "include_this_session": {
+                    "type": "boolean",
+                    "description": "Also move this conversation, when this run ends. Default false.",
+                },
+                "collection_id": {
+                    "type": "integer",
+                    "description": "File the docs in this collection of the project. Default: unfiled.",
+                },
+            },
+            "required": ["project"],
+        },
+    )
+    async def move_to_project(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            try:
+                p = move_out.plan(s, _move_args(args, run.run_id), run.run_id)
+            except move_out.MoveError as exc:
+                return _error(str(exc))
+            target_id, own_later = p.target.id, p.own_later
+            result = move_out.apply(s, p)
+        if own_later:
+            run.move_when_done(target_id)
+        return _ok(result)
+
+    return [list_projects, list_sessions, read_session, create_project, move_to_project]
+
+
+def build_mercury_server(
+    project_id: int,
+    organize_board: bool = False,
+    settings: bool = False,
+    move_out_run: MoveOutRun | None = None,
+):
     tools = build_task_tools(project_id) + build_doc_tools(project_id)
     if organize_board:
         tools += build_organizer_task_tools(project_id)
     if settings:
         tools += build_settings_tools() + build_appearance_tools()
+    if move_out_run is not None:
+        tools += build_move_out_tools(project_id, move_out_run)
     return create_sdk_mcp_server(name=SERVER_NAME, tools=tools)

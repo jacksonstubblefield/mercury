@@ -1,10 +1,12 @@
 import { useEffect, useState } from "react";
 import { openExternal } from "../api";
-import type { Project, Task } from "../types";
+import type { AgentRun, Project, Task } from "../types";
 import { AgentsTab, type FocusRequest } from "./AgentsTab";
 import { BoardTab } from "./BoardTab";
 import { GitHubTab } from "./GitHubTab";
+import { DocLinksProvider } from "./DocModal";
 import { DocsTab } from "./DocsTab";
+import { MoveOutButton } from "./MoveOutButton";
 import { OverviewTab } from "./OverviewTab";
 import { ProjectForm } from "./ProjectForm";
 import { SourceControlTab } from "./SourceControlTab";
@@ -30,17 +32,21 @@ interface Props {
   onChanged: () => void;
   /** Open a session in the Agents tab, e.g. from the sidebar's Sessions list. A new nonce reopens it. */
   openSession?: FocusRequest | null;
+  /** Open a session in another project (a scratch conversation that was moved while it was on screen). */
+  onOpenElsewhere: (projectId: number, runId: number) => void;
 }
 
-export function ProjectView({ project, onChanged, openSession }: Props) {
+export function ProjectView({ project, onChanged, openSession, onOpenElsewhere }: Props) {
   const personal = project.kind === "personal";
   const only = project.scratch ? SCRATCH_TABS : personal ? PERSONAL_TABS : null;
   const tabs = only ? only.map((id) => TABS.find((t) => t.id === id)!) : TABS;
   const [tab, setTab] = useState<TabId>(openSession || project.scratch ? "agents" : "overview");
   const [editing, setEditing] = useState(false);
-  // A task handed to the Agents tab from the board ("Run agent").
+  // A task handed to the Agents tab's New session form from the board ("Set up run…").
   const [agentTask, setAgentTask] = useState<Task | null>(null);
   const [focus, setFocus] = useState<FocusRequest | null>(openSession ?? null);
+  // A doc to show in the Docs tab, from a doc pop-up's "Open in Docs".
+  const [docFocus, setDocFocus] = useState<number | null>(null);
 
   useEffect(() => {
     if (!openSession) return;
@@ -60,6 +66,12 @@ export function ProjectView({ project, onChanged, openSession }: Props) {
     setTab("agents");
   }
 
+  /** A conversation about moving work out of Scratch just started. */
+  function openStarted(run: AgentRun) {
+    onChanged();
+    openRun(run.id, "open");
+  }
+
   return (
     <>
       <header className="project-header">
@@ -69,6 +81,7 @@ export function ProjectView({ project, onChanged, openSession }: Props) {
           <button className="btn ghost small" onClick={() => setEditing(true)} title="Project settings">
             ⚙ Settings
           </button>
+          {project.scratch && <MoveOutButton project={project} label="Move work to a project" ghost onStarted={openStarted} />}
         </h1>
         <div className="meta">
           {project.scratch && <span>Sessions that don't belong to a project</span>}
@@ -91,10 +104,26 @@ export function ProjectView({ project, onChanged, openSession }: Props) {
         </nav>
       </header>
 
+      {/* Doc refs (MER-D3) anywhere in the project open the doc in a pop-up. */}
+      <DocLinksProvider
+        project={project}
+        onOpenInDocs={(id) => {
+          setDocFocus(id);
+          setTab("docs");
+        }}
+      >
       <section className="content">
         {tab === "overview" && <OverviewTab project={project} onOpenRun={(id) => openRun(id, "open")} />}
-        {tab === "board" && <BoardTab project={project} onRunAgent={runAgentOn} onOpenRun={openRun} onChanged={onChanged} />}
-        {tab === "docs" && <DocsTab project={project} onOpenRun={openRun} />}
+        {tab === "board" && <BoardTab project={project} onRunAgent={runAgentOn} onOpenRun={openRun} onMoveStarted={openStarted} onChanged={onChanged} />}
+        {tab === "docs" && (
+          <DocsTab
+            project={project}
+            onOpenRun={openRun}
+            onMoveStarted={openStarted}
+            focusDoc={docFocus}
+            onConsumeFocusDoc={() => setDocFocus(null)}
+          />
+        )}
         {tab === "agents" && (
           <AgentsTab
             project={project}
@@ -103,12 +132,14 @@ export function ProjectView({ project, onChanged, openSession }: Props) {
             focus={focus}
             onRunAgent={runAgentOn}
             onOpenRun={(id) => openRun(id, "open")}
+            onMoved={(run) => onOpenElsewhere(run.project_id, run.id)}
             onChanged={onChanged}
           />
         )}
         {tab === "scm" && <SourceControlTab project={project} />}
         {tab === "github" && <GitHubTab project={project} onChanged={onChanged} />}
       </section>
+      </DocLinksProvider>
 
       {editing && (
         <ProjectForm

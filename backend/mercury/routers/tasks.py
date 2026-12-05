@@ -1,14 +1,18 @@
 from __future__ import annotations
 
+import logging
+from typing import Optional
+
 from fastapi import APIRouter, HTTPException
 from sqlmodel import select
 
-from ..models import Task, TaskCreate, TaskRead, TaskUpdate, utcnow
-from ..services import attachments, task_archive, task_tree
+from ..models import Task, TaskCreate, TaskRead, TaskSuggestion, TaskSuggestionRequest, TaskUpdate, utcnow
+from ..services import attachments, task_archive, task_suggestions, task_tree
 from ..services.mercury_tools import next_position
-from .deps import SessionDep, get_project_or_404
+from .deps import RunsDep, SessionDep, get_project_or_404
 
 router = APIRouter(prefix="/api", tags=["tasks"])
+log = logging.getLogger(__name__)
 
 # Pictures one task can hold. A run on the task sends them all with its first message.
 MAX_TASK_IMAGES = attachments.MAX_IMAGES
@@ -53,6 +57,18 @@ def create_task(project_id: int, body: TaskCreate, session: SessionDep):
         raise
     session.refresh(task)
     return task_archive.read([task])[0]
+
+
+@router.post("/projects/{project_id}/suggest-task", response_model=Optional[TaskSuggestion])
+async def suggest_task(project_id: int, body: TaskSuggestionRequest, session: SessionDep, runs: RunsDep):
+    """One task to do in the time the user has; null when there's nothing (left) to pick from."""
+    project = get_project_or_404(session, project_id)
+    tasks = task_suggestions.candidates(session, project, body.exclude)
+    try:
+        return await task_suggestions.suggest(project, tasks, body.minutes, runs.client_factory)
+    except Exception as exc:
+        log.warning("Couldn't suggest a task for project %s", project_id, exc_info=True)
+        raise HTTPException(502, f"Couldn't pick a task: {exc}") from exc
 
 
 def _get_task(session, task_id: int) -> Task:

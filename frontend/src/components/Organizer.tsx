@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
+import { useMarkSeen } from "../hooks";
 import { ACTIVE_STATUSES } from "../sessions";
 import type { AgentRun, Project } from "../types";
 import { Markdown } from "./Markdown";
@@ -25,10 +26,14 @@ interface Props {
   onOpenRun: (runId: number) => void;
   /** Called once when an organizer run finishes (for views that cache what they show). */
   onFinished?: () => void;
+  /** Shown at the start of the button row (the board puts its Board / Archived switch here). */
+  leading?: ReactNode;
+  /** Shown after the Organize button (the board puts "I have some time" here). */
+  trailing?: ReactNode;
 }
 
 /** The Organize button for the board or the docs, the run's progress, and its summary when done. */
-export function Organizer({ project, target, onChanged, onOpenRun, onFinished }: Props) {
+export function Organizer({ project, target, onChanged, onOpenRun, onFinished, leading, trailing }: Props) {
   const [run, setRun] = useState<AgentRun | null>(null);
   const [finished, setFinished] = useState<AgentRun | null>(null);
   const [starting, setStarting] = useState(false);
@@ -40,7 +45,8 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished }:
 
   const active = !!run && ACTIVE_STATUSES.has(run.status);
 
-  // Pick up an organizer that's already running (started earlier, or in another window).
+  // Pick up an organizer that's already running (started earlier, or in another window), or one that
+  // finished while the user was elsewhere and that they haven't seen yet.
   useEffect(() => {
     let cancelled = false;
     setRun(null);
@@ -48,14 +54,21 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished }:
     api
       .runs(project.id)
       .then((runs) => {
-        const running = runs.find((r) => r.purpose === `organize_${target}` && ACTIVE_STATUSES.has(r.status));
-        if (!cancelled && running) setRun(running);
+        const latest = runs.filter((r) => r.purpose === `organize_${target}`).sort((a, b) => b.id - a.id)[0];
+        if (cancelled || !latest) return;
+        if (ACTIVE_STATUSES.has(latest.status)) setRun(latest);
+        else if (!latest.seen) setFinished(latest);
       })
       .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [project.id, target]);
+
+  // Showing the result counts as seeing it, which takes the run off the sidebar's Sessions list.
+  useMarkSeen(finished && !finished.seen ? finished.id : null, (seen) =>
+    setFinished((f) => (f?.id === seen.id ? seen : f)),
+  );
 
   const poll = useCallback(async () => {
     if (!run) return;
@@ -97,6 +110,7 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished }:
   return (
     <div className="organizer">
       <div className="row organizer-bar">
+        {leading}
         <button
           className="btn small organizer-btn"
           disabled={active || starting}
@@ -119,6 +133,7 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished }:
             {run.status === "waiting_approval" && <span className="faint">waiting for your approval</span>}
           </>
         )}
+        {trailing}
         {error && <span className="error-text">{error}</span>}
       </div>
       {finished && <OrganizeResult run={finished} onOpen={() => onOpenRun(finished.id)} onDismiss={() => setFinished(null)} />}

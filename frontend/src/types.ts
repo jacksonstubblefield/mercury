@@ -24,6 +24,8 @@ export interface Project {
   default_model: AgentModel | null;
   /** The built-in Scratch project, for sessions without a project of their own. It can't be deleted or renamed. */
   scratch: boolean;
+  /** Its place in the sidebar, lowest first (ties by name). Change it with api.reorderProjects. */
+  position: number;
   created_at: string;
   updated_at: string;
   open_tasks: number;
@@ -31,7 +33,7 @@ export interface Project {
 }
 
 export type ProjectInput = Partial<
-  Omit<Project, "id" | "scratch" | "created_at" | "updated_at" | "open_tasks" | "active_runs">
+  Omit<Project, "id" | "scratch" | "position" | "created_at" | "updated_at" | "open_tasks" | "active_runs">
 >;
 
 export interface Task {
@@ -60,6 +62,16 @@ export interface Task {
 
 /** A task change. `images` lists the pictures to keep, in order; `add_images` appends new ones (base64). */
 export type TaskChanges = Partial<Omit<Task, "images">> & { images?: string[]; add_images?: string[] };
+
+/** The board's "I have some time" pick (backend: services/task_suggestions.py). */
+export interface TaskSuggestion {
+  task_id: number;
+  /** e.g. "MER-12" */
+  ref: string;
+  title: string;
+  why: string;
+  first_step: string;
+}
 
 export type DocStatus = "current" | "draft" | "superseded" | "archived";
 export type DocKind = "doc" | "rules";
@@ -170,6 +182,16 @@ export interface MemoryImportPreview {
   items: MemoryImportItem[];
 }
 
+/** A skill (or custom slash command) the project's agent sessions can use. Start a message with `/name args` to use it. */
+export interface SkillInfo {
+  name: string;
+  description: string;
+  /** What goes after the name, e.g. "<file>". */
+  argument_hint: string | null;
+  /** "user", "project", "claude.ai sync", a plugin…; null for Claude Code's own skills. */
+  source: string | null;
+}
+
 /** What a run is for: coding work, or tidying the board or the docs (the Organize buttons). */
 export type RunPurpose = "work" | "organize_board" | "organize_docs";
 
@@ -186,9 +208,13 @@ export interface AgentRun {
   max_budget_usd: number | null;
   status: RunStatus;
   session_id: string | null;
+  /** The folder it runs in when that isn't the project's (a session moved out of Scratch). */
+  cwd: string | null;
   /** Pasted images sent with the prompt; load them from api.attachmentUrl(name). */
   images: string[];
   result: string | null;
+  /** One or two plain sentences on where the task stands after the session up to this run (task sessions only). */
+  summary: string | null;
   error: string | null;
   cost_usd: number | null; // this run's own cost
   session_cost_usd: number | null; // the Claude session's running total when this run ended

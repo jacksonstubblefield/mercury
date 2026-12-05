@@ -114,6 +114,9 @@ class Project(ProjectBase, table=True):
     # The last task / doc number handed out in this project; numbers aren't reused.
     task_seq: int = 0
     doc_seq: int = 0
+    # Where it sits in the sidebar, lowest first (ties by name). New projects go last; the user
+    # reorders by dragging (PUT /api/projects/order).
+    position: float = 0
     created_at: datetime = Field(default_factory=utcnow)
     updated_at: datetime = Field(default_factory=utcnow)
 
@@ -135,10 +138,15 @@ class ProjectUpdate(SQLModel):
     default_model: Optional[AgentModel] = None  # send null to use the app default
 
 
+class ProjectOrder(SQLModel):
+    ids: list[int]  # projects in their new sidebar order; ones left out keep their place after these
+
+
 class ProjectRead(ProjectBase):
     id: int
     key: str
     scratch: bool
+    position: float
     created_at: datetime
     updated_at: datetime
     open_tasks: int = 0
@@ -203,6 +211,21 @@ class TaskUpdate(SQLModel):
     # The task's pictures to keep, in order (names from Task.images); ones left out are deleted.
     images: Optional[list[str]] = None
     add_images: list[str] = []  # new pictures, base64 as in TaskCreate, appended after the kept ones
+
+
+class TaskSuggestionRequest(SQLModel):
+    """The board's "I have some time" button (services/task_suggestions.py)."""
+
+    minutes: int = Field(ge=5, le=480)
+    exclude: list[int] = []  # ids of tasks passed over while the panel is open; never stored
+
+
+class TaskSuggestion(SQLModel):
+    task_id: int
+    ref: str  # e.g. "MER-12"
+    title: str
+    why: str
+    first_step: str
 
 
 # --------------------------------------------------------------------------- docs
@@ -396,9 +419,15 @@ class AgentRun(AgentRunBase, table=True):
     purpose: RunPurpose = RunPurpose.work  # follow-ups keep their parent's
     status: RunStatus = RunStatus.queued
     session_id: Optional[str] = None  # Claude session id, used to resume / follow up
+    # The folder the session runs in when that isn't the project's: one moved out of Scratch can still only be
+    # resumed from where it started (services/move_out.py). Follow-ups keep their parent's.
+    cwd: Optional[str] = None
     # Pasted images sent with the prompt: attachment names (see services/attachments.py).
     images: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
     result: Optional[str] = None
+    # One or two plain sentences on where the task stands after the session up to this run, for the
+    # task's session list (services/session_summaries.py). None until written; only task sessions get one.
+    summary: Optional[str] = None
     error: Optional[str] = None
     # This run's own cost. The SDK reports a resumed session's running total (total_cost_usd), so a
     # follow-up's cost is that total minus the nearest earlier run's (session_cost_usd); see agent_runner.
@@ -423,6 +452,14 @@ class OrganizeRequest(SQLModel):
     target: Literal["board", "docs"]
 
 
+class MoveOutRequest(SQLModel):
+    """What to move out of Scratch: one of these, or none to let the agent look at everything there."""
+
+    task_id: Optional[int] = None
+    doc_id: Optional[int] = None
+    run_id: Optional[int] = None  # any run of the conversation
+
+
 class AgentFollowUp(SQLModel):
     prompt: str
     permission_mode: Optional[PermissionMode] = None
@@ -443,6 +480,15 @@ class AgentMessageQueued(SQLModel):
 
 class PermissionModeUpdate(SQLModel):
     permission_mode: PermissionMode
+
+
+class SkillInfo(SQLModel):
+    """A skill (or custom slash command) the project's agent sessions can use; see services/skills.py."""
+
+    name: str  # used as "/name args" at the start of a message
+    description: str = ""
+    argument_hint: Optional[str] = None  # e.g. "<file>"; what goes after the name
+    source: Optional[str] = None  # "user", "project", "claude.ai sync", a plugin…; None for Claude Code's own
 
 
 class AgentEvent(SQLModel, table=True):

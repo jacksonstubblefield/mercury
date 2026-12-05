@@ -96,7 +96,11 @@ _ADDED_COLUMNS = [
     ("project", "kind", "VARCHAR(8) NOT NULL DEFAULT 'code'"),
     # Filled in by task_archive.backfill (init_db).
     ("task", "done_at", "DATETIME"),
+    ("agentrun", "summary", "VARCHAR"),
+    ("agentrun", "cwd", "VARCHAR"),
     ("task", "parent_id", "INTEGER REFERENCES task (id) ON DELETE SET NULL"),
+    # All 0 at first, so existing projects keep their alphabetical order until the user drags one.
+    ("project", "position", "FLOAT NOT NULL DEFAULT 0"),
 ]
 
 

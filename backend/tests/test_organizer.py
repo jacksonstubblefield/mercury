@@ -76,6 +76,26 @@ def test_organize_returns_the_run_already_in_progress(make_client):
         client.post(f"/api/runs/{run_id}/cancel")
 
 
+def test_organizer_runs_show_in_the_sidebar_sessions_list(make_client):
+    park = {"on": True}  # the first run waits for approval, so it's seen while it works
+    client = make_client(lambda opts: FakeClient(opts, ask_permission=park["on"]))
+    p = client.post("/api/projects", json={"name": "Demo"}).json()
+    run = client.post(f"/api/projects/{p['id']}/organize", json={"target": "docs"}).json()
+    _wait_for(client, run["id"], {"waiting_approval"})
+    items = client.get("/api/sessions/attention").json()
+    assert [(a["run_id"], a["title"]) for a in items] == [(run["id"], "Organize the docs")]
+    client.post(f"/api/runs/{run['id']}/cancel")
+    assert client.get("/api/sessions/attention").json() == []  # cancelled: the user stopped it
+
+    # A finished one stays as done until the user sees it (on the board or docs page, or in its session).
+    park["on"] = False
+    run = client.post(f"/api/projects/{p['id']}/organize", json={"target": "board"}).json()
+    _wait_for(client, run["id"], {"succeeded"})
+    assert [(a["run_id"], a["status"]) for a in client.get("/api/sessions/attention").json()] == [(run["id"], "succeeded")]
+    client.post(f"/api/runs/{run['id']}/seen")
+    assert client.get("/api/sessions/attention").json() == []
+
+
 def test_work_runs_have_no_organizer_tools(make_client, tmp_path):
     client = make_client(lambda opts: FakeClient(opts))
     p = client.post("/api/projects", json={"name": "Demo", "repo_path": str(tmp_path)}).json()

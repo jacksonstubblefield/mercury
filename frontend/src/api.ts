@@ -27,8 +27,10 @@ import type {
   ScmRepoStatus,
   ScmStatus,
   SessionAttention,
+  SkillInfo,
   Task,
   TaskChanges,
+  TaskSuggestion,
   Theme,
 } from "./types";
 
@@ -84,6 +86,8 @@ export const api = {
   createProject: (body: ProjectInput) => post<Project>("/api/projects", body),
   updateProject: (id: number, body: ProjectInput) => patch<Project>(`/api/projects/${id}`, body),
   deleteProject: (id: number) => del(`/api/projects/${id}`),
+  /** Sidebar order: these projects first, in this order. Returns the whole list, reordered. */
+  reorderProjects: (ids: number[]) => request<Project[]>("PUT", "/api/projects/order", { ids }),
   suggestProjectKey: (name: string) =>
     get<{ key: string }>(`/api/projects/suggest-key?name=${encodeURIComponent(name)}`),
   git: (id: number) => get<GitSummary>(`/api/projects/${id}/git`),
@@ -92,6 +96,9 @@ export const api = {
   createTask: (projectId: number, body: TaskChanges) => post<Task>(`/api/projects/${projectId}/tasks`, body),
   updateTask: (id: number, body: TaskChanges) => patch<Task>(`/api/tasks/${id}`, body),
   deleteTask: (id: number) => del(`/api/tasks/${id}`),
+  /** One task to do in `minutes`, skipping the `exclude` ids. null: nothing (left) to pick from. */
+  suggestTask: (projectId: number, minutes: number, exclude: number[]) =>
+    post<TaskSuggestion | null>(`/api/projects/${projectId}/suggest-task`, { minutes, exclude }),
 
   docs: (projectId: number) => get<DocListItem[]>(`/api/projects/${projectId}/docs`),
   searchDocs: (projectId: number, q: string, collectionId?: number) =>
@@ -160,6 +167,9 @@ export const api = {
   /** Whether each file these runs' file tools touched still exists, keyed by the path the agent used. */
   editedFiles: (runIds: number[]) =>
     get<Record<string, boolean>>(`/api/edited-files?${new URLSearchParams(runIds.map((id) => ["run_id", String(id)]))}`),
+  /** Skills the project's agent sessions can use, from Claude Code (cached on the backend for a couple of minutes). */
+  skills: (projectId: number, refresh = false) =>
+    get<SkillInfo[]>(`/api/projects/${projectId}/skills${refresh ? "?refresh=true" : ""}`),
   startRun: (
     projectId: number,
     body: {
@@ -175,11 +185,16 @@ export const api = {
   ) => post<AgentRun>(`/api/projects/${projectId}/runs`, body),
   /** Starts an organizer run, or returns the one already organizing that target. */
   organize: (projectId: number, target: "board" | "docs") => post<AgentRun>(`/api/projects/${projectId}/organize`, { target }),
+  /** Starts a conversation about moving something (or whatever has outgrown it) from Scratch to a project. */
+  moveOut: (scratchId: number, what: { task_id?: number; doc_id?: number; run_id?: number }) =>
+    post<AgentRun>(`/api/projects/${scratchId}/move-out`, what),
   cancelRun: (id: number) => post<AgentRun>(`/api/runs/${id}/cancel`),
   /** Sessions across all projects that are running, waiting on the user, or finished and unseen. */
   attention: () => get<SessionAttention[]>("/api/sessions/attention"),
   /** The user has looked at a finished run (ignored for runs still going). */
   markSeen: (id: number) => post<AgentRun>(`/api/runs/${id}/seen`),
+  /** Write the plain-language summary of the session ending in this run, if it has none yet. */
+  summarizeRun: (id: number) => post<AgentRun>(`/api/runs/${id}/summary`),
   followUp: (id: number, prompt: string, permission_mode?: PermissionMode, images?: string[], model?: AgentModel | null) =>
     post<AgentRun>(`/api/runs/${id}/follow-up`, { prompt, permission_mode, images, model }),
   /** Queue a message for a working run; the agent reads it as soon as it can. 409 once the run is ending. */
@@ -206,6 +221,8 @@ export interface MercuryBridge {
   /** The full paths of the files the user picked; empty if they cancelled. */
   pickFiles(): Promise<string[]>;
   openExternal(url: string): Promise<void>;
+  /** Open an absolute file path in VS Code, in the window that has `folder` open (or a new one). */
+  openInVSCode(file: string, folder: string | null): Promise<{ error?: string }>;
   /** Show a desktop notification and flash the taskbar; clicking it fires onOpenRun. */
   notify(n: { title: string; body: string; projectId: number; runId: number }): void;
   /** Called when the user clicks a notification. Returns an unsubscribe function. */

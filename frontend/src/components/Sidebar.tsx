@@ -1,3 +1,4 @@
+import { useState, type DragEvent } from "react";
 import { attentionDetail, attentionLabel, attentionState } from "../sessions";
 import type { Project, ProjectStatus, SessionAttention } from "../types";
 
@@ -14,6 +15,8 @@ interface Props {
   selectedId: number | null;
   onSelect: (id: number) => void;
   onNew: () => void;
+  /** The user dragged a project to a new place: every project's id (Scratch aside) in the new order. */
+  onReorder: (ids: number[]) => void;
   /** The app page open instead of a project, if any. */
   page: Page | null;
   onOpenPage: (page: Page) => void;
@@ -22,15 +25,97 @@ interface Props {
   onOpenSession: (session: SessionAttention) => void;
 }
 
-export function Sidebar({ projects, selectedId, onSelect, onNew, page, onOpenPage, sessions, onOpenSession }: Props) {
+export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page, onOpenPage, sessions, onOpenSession }: Props) {
   const byId = new Map(projects.map((p) => [p.id, p]));
   const shown = sessions.filter((s) => byId.has(s.project_id));
   // Scratch is pinned below the user's projects, just above the app pages, apart from their status groups.
   const scratch = projects.find((p) => p.scratch);
-  const projectItem = (p: Project) => (
+
+  // Dragging a project to reorder it, within its own status group. The whole group (heading, rows and
+  // the edges between them) takes the drop, so the cursor doesn't flip to "not allowed" along the way.
+  const [dragId, setDragId] = useState<number | null>(null);
+  // Where it would land: the index in its group it would be inserted at, among the other rows.
+  const [dropAt, setDropAt] = useState<number | null>(null);
+  const dragged = dragId === null ? undefined : byId.get(dragId);
+
+  function endDrag() {
+    setDragId(null);
+    setDropAt(null);
+  }
+
+  /** Where in the group (counting the other rows only) the pointer is: the row it is above, or the end. */
+  function dropIndex(e: DragEvent<HTMLElement>) {
+    const rows = [...e.currentTarget.querySelectorAll<HTMLElement>("[data-project-id]")].filter(
+      (el) => Number(el.dataset.projectId) !== dragId,
+    );
+    const i = rows.findIndex((el) => {
+      const r = el.getBoundingClientRect();
+      return e.clientY < r.top + r.height / 2;
+    });
+    return i === -1 ? rows.length : i;
+  }
+
+  const groupDragProps = (status: ProjectStatus, group: Project[]) => {
+    if (!dragged || dragged.status !== status) return {};
+    return {
+      onDragOver: (e: DragEvent<HTMLElement>) => {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "move";
+        const i = dropIndex(e);
+        if (i !== dropAt) setDropAt(i);
+      },
+      onDragLeave: (e: DragEvent<HTMLElement>) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setDropAt(null);
+      },
+      onDrop: (e: DragEvent<HTMLElement>) => {
+        e.preventDefault();
+        const others = group.filter((p) => p.id !== dragged.id);
+        const i = dropIndex(e);
+        const target = others[i]; // insert before it; none: after the group's last project
+        const ids = projects.filter((p) => !p.scratch && p.id !== dragged.id).map((p) => p.id);
+        const at = target ? ids.indexOf(target.id) : others.length ? ids.indexOf(others[others.length - 1].id) + 1 : ids.length;
+        ids.splice(at, 0, dragged.id);
+        endDrag();
+        const before = projects.filter((p) => !p.scratch).map((p) => p.id);
+        if (ids.some((id, k) => id !== before[k])) onReorder(ids);
+      },
+    };
+  };
+
+  /** The drop line for row `p` of `group`: above the row it would land before, or below the last row. */
+  function dropClass(p: Project, group: Project[]) {
+    if (!dragged || dropAt === null || dragged.status !== p.status || p.id === dragged.id) return "";
+    const others = group.filter((q) => q.id !== dragged.id);
+    const from = group.indexOf(dragged);
+    if (dropAt === from) return ""; // where it already is
+    const i = others.indexOf(p);
+    if (i === dropAt) return "drop-before";
+    if (dropAt === others.length && i === others.length - 1) return "drop-after";
+    return "";
+  }
+
+  const projectItem = (p: Project, group?: Project[]) => (
     <div
       key={p.id}
-      className={`project-item ${!page && p.id === selectedId ? "active" : ""}`}
+      data-project-id={group ? p.id : undefined}
+      draggable={!!group}
+      onDragStart={
+        group
+          ? (e) => {
+              e.dataTransfer.effectAllowed = "move";
+              // A private type, so text boxes elsewhere in the app don't take the drop.
+              e.dataTransfer.setData("application/x-mercury-project", String(p.id));
+              setDragId(p.id);
+            }
+          : undefined
+      }
+      onDragEnd={group ? endDrag : undefined}
+      className={[
+        "project-item",
+        !page && p.id === selectedId ? "active" : "",
+        p.id === dragId ? "dragging" : "",
+        group ? dropClass(p, group) : "",
+      ].join(" ")}
       onClick={() => onSelect(p.id)}
       title={p.scratch ? "Sessions that don't belong to a project" : p.kind === "personal" ? "Personal project" : (p.repo_path ?? undefined)}
     >
@@ -86,9 +171,9 @@ export function Sidebar({ projects, selectedId, onSelect, onNew, page, onOpenPag
           const group = projects.filter((p) => !p.scratch && p.status === status);
           if (group.length === 0) return null;
           return (
-            <div key={status}>
+            <div key={status} className="sidebar-group" {...groupDragProps(status, group)}>
               <div className="sidebar-heading">{label}</div>
-              {group.map(projectItem)}
+              {group.map((p) => projectItem(p, group))}
             </div>
           );
         })}
