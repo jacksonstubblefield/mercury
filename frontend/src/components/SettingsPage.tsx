@@ -3,6 +3,7 @@ import { api } from "../api";
 import { useLoader, usePolling } from "../hooks";
 import { MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, modelInfo } from "../agentModels";
+import { ClaudeSignIn } from "./ClaudeSignIn";
 import type { AgentModel, AgentSettingsAccess, PermissionMode, Preferences, SessionOpenScroll } from "../types";
 
 // Agents can change settings too (get_settings / update_settings), so keep the page current.
@@ -85,6 +86,12 @@ export function SettingsPage() {
           prefs.error ? <p className="error-text">Couldn't load settings: {prefs.error}</p> : <p className="faint">Loading…</p>
         ) : (
           <div className="settings">
+            <div className="card">
+              <h3>Claude account</h3>
+              <ClaudeSignIn />
+              <p className="faint settings-hint">Every agent session runs on this sign-in.</p>
+            </div>
+
             <div className="card">
               <h3>Agent sessions</h3>
               <label htmlFor="default-model">Default model for new sessions</label>

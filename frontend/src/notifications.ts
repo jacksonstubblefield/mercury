@@ -45,6 +45,8 @@ function describe(s: SessionAttention, projectName: string): { title: string; bo
       return { title: `${projectName}: ${attentionDetail(s)}`, body: label };
     case "failed":
       return { title: `${projectName}: agent failed`, body: plainExcerpt(s.error ?? "", 180) || label };
+    case "limit_hit":
+      return { title: `${projectName}: agent hit a usage limit`, body: plainExcerpt(s.error ?? "", 180) || label };
     default:
       return { title: `${projectName}: agent finished`, body: plainExcerpt(s.result ?? "", 180) || label };
   }

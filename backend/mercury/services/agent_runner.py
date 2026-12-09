@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 import uuid
 import warnings
@@ -28,6 +29,7 @@ from claude_agent_sdk import (
     ClaudeSDKClient,
     PermissionResultAllow,
     PermissionResultDeny,
+    RateLimitEvent,
     ResultMessage,
     SystemMessage,
     TextBlock,
@@ -203,6 +205,37 @@ def serialize_message(message: Any) -> list[tuple[str, dict]]:
             )
         )
     return events
+
+
+_LIMIT_TEXT = re.compile(r"\bhit your\b.*\blimit\b", re.IGNORECASE)  # "You've hit your 5-hour limit · resets 3:20pm"
+
+
+def hit_limit(message: Any) -> bool:
+    """Whether this SDK message says a Claude usage or rate limit stopped the agent."""
+    if isinstance(message, AssistantMessage):
+        return message.error == "rate_limit"
+    if isinstance(message, RateLimitEvent):
+        return message.rate_limit_info.status == "rejected"
+    if isinstance(message, ResultMessage):
+        return message.is_error and (message.api_error_status == 429 or bool(_LIMIT_TEXT.search(message.result or "")))
+    return False
+
+
+# What the CLI says when its sign-in has run out or is missing: "Failed to authenticate: this login reached
+# its time limit and cannot be renewed. Run `claude auth login` ...", or "Not logged in · Please run /login".
+_AUTH_TEXT = re.compile(
+    r"\bfailed to authenticate\b|\bnot logged in\b|\bclaude auth login\b|\boauth token has expired\b|\binvalid api key\b",
+    re.IGNORECASE,
+)
+
+
+def auth_failed(message: Any) -> bool:
+    """Whether this SDK message says Claude Code couldn't sign in, so the user has to sign in again."""
+    if isinstance(message, AssistantMessage):
+        return message.error == "authentication_failed"
+    if isinstance(message, ResultMessage):
+        return message.is_error and (message.api_error_status == 401 or bool(_AUTH_TEXT.search(message.result or "")))
+    return False
 
 
 def prompt_input(prompt: str, images: list[str], message_id: str | None = None) -> Any:
@@ -790,6 +823,8 @@ class RunManager:
                 self._set_task_status(run.task_id, TaskStatus.review, {TaskStatus.in_progress})
                 self._refresh_usage()
                 self._summarize_later(run_id)
+            elif final["status"] == RunStatus.limit_hit:
+                self._refresh_usage()  # so the usage gauge shows the limit
         except asyncio.CancelledError:
             self._emit(run_id, "status", {"message": "Run cancelled."})
             self._update_run(run_id, status=RunStatus.cancelled, finished_at=utcnow())
@@ -835,8 +870,12 @@ class RunManager:
         while True:
             result: ResultMessage | None = None
             heard = False
+            limited = False
+            signed_out = False
             async for message in _turn(client, start_within):
                 heard = True
+                limited = limited or hit_limit(message)
+                signed_out = signed_out or auth_failed(message)
                 turn_cost = None
                 if isinstance(message, UserMessage):
                     self._take_in(run.id, inbox, [message.uuid])
@@ -858,6 +897,8 @@ class RunManager:
                         initialised = True
                     elif kind == "result":
                         payload["cost_usd"] = turn_cost
+                        payload["limit_hit"] = bool(message.is_error and limited)
+                        payload["auth_failed"] = bool(message.is_error and signed_out)  # the UI offers to sign in
                     self._emit(run.id, kind, payload)
                     if kind == "system" and payload.get("session_id"):
                         self._update_run(run.id, session_id=payload["session_id"])
@@ -874,7 +915,11 @@ class RunManager:
                 "num_turns": num_turns,
                 "session_id": result.session_id,
             }
-            final = {"status": RunStatus.failed if result.is_error else RunStatus.succeeded, **progress}
+            if not result.is_error:
+                status = RunStatus.succeeded
+            else:
+                status = RunStatus.limit_hit if limited else RunStatus.failed
+            final = {"status": status, **progress}
             if result.is_error:
                 final["error"] = result.result or result.subtype
             if result.is_error or not inbox.queued:

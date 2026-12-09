@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { timeAgo } from "../hooks";
 import type { UsageWindow } from "../types";
 import type { ClaudeUsageState } from "../usage";
+import { ClaudeSignIn } from "./ClaudeSignIn";
 
 function resetLabel(iso: string): string {
   const at = new Date(iso);
@@ -128,14 +129,11 @@ export function UsagePage({ usage }: { usage: ClaudeUsageState }) {
               <p className={data.status === "error" ? "error-text" : "muted"}>
                 {data.message}
                 {data.status === "error" && data.retry_at && ` Trying again ${countdown(data.retry_at)}.`}
-                {data.status === "signed_out" && (
-                  <>
-                    {" "}
-                    Run <code>claude</code> and use <code>/login</code> to sign in with a Pro or Max plan. Usage limits
-                    don't apply to API-key billing.
-                  </>
-                )}
+                {data.status === "signed_out" && " Sign in with a Pro or Max plan. Usage limits don't apply to API-key billing."}
               </p>
+            )}
+            {data && (data.status === "signed_out" || data.status === "expired") && (
+              <ClaudeSignIn onSignedIn={() => void refresh()} />
             )}
 
             {data?.status === "ok" && data.windows.length === 0 && (

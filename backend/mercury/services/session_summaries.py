@@ -77,6 +77,8 @@ def build_prompt(task: Task | None, runs: list[AgentRun]) -> str:
         lines = [f"Message {i} from the person:\n{_clip(said, MAX_PROMPT_CHARS)}"]
         if run.result and run.result.strip():
             lines.append(f"The agent's wrap-up:\n{_clip(run.result, MAX_RESULT_CHARS)}")
+        elif run.status == RunStatus.limit_hit:
+            lines.append(f"The agent stopped at a Claude usage limit: {_clip(run.error or 'no reason given', 500)}")
         elif run.status == RunStatus.failed:
             lines.append(f"The agent failed: {_clip(run.error or 'no reason given', 500)}")
         else:

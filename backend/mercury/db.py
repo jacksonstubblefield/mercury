@@ -125,6 +125,11 @@ def _migrate(engine) -> None:
                 added.add((table, column))
         if ("agentrun", "session_cost_usd") in added:
             _split_run_costs(conn)
+        if "agentrun" in tables and {"status", "error"} <= {c["name"] for c in insp.get_columns("agentrun")}:
+            # Runs that stopped at a usage limit used to be marked plain failed.
+            conn.execute(
+                text("UPDATE agentrun SET status = 'limit_hit' WHERE status = 'failed' AND error LIKE '%hit your % limit%'")
+            )
         if "doc" in tables:
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_doc_source_key ON doc (source_key)"))
             conn.execute(text("CREATE INDEX IF NOT EXISTS ix_doc_collection_id ON doc (collection_id)"))

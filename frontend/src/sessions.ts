@@ -19,12 +19,13 @@ function label(prompt: string, images: number): string {
 }
 
 /** What a session in the Sessions list is doing, from the user's point of view. */
-export type AttentionState = "needs_you" | "done" | "failed" | "working";
+export type AttentionState = "needs_you" | "done" | "failed" | "limit_hit" | "working";
 
 export function attentionState(a: SessionAttention): AttentionState {
   if (a.status === "waiting_approval") return "needs_you";
   if (a.status === "succeeded") return "done";
   if (a.status === "failed") return "failed";
+  if (a.status === "limit_hit") return "limit_hit";
   return "working";
 }
 
@@ -41,6 +42,8 @@ export function attentionDetail(a: SessionAttention): string {
       return "Done";
     case "failed":
       return "Failed";
+    case "limit_hit":
+      return "Limit hit";
     default:
       return a.status === "queued" ? "Starting…" : "Working…";
   }
@@ -86,7 +89,7 @@ export function sessionCost(session: Session): number {
 }
 
 export interface SessionSummary {
-  kind: "result" | "error" | "none";
+  kind: "result" | "error" | "limit" | "none";
   /** The agent's own wrap-up (the newest turn's final message), or the error it failed with. */
   text: string;
   /** A short plain-language summary of the session, written by Mercury from the wrap-ups; null until written. */
@@ -98,7 +101,13 @@ export interface SessionSummary {
 /** How a session ended, from the newest run that has something to say. */
 export function sessionSummary(session: Session): SessionSummary {
   for (const run of [...session.runs].reverse()) {
-    if (run.status === "failed" && run.error) return { kind: "error", text: run.error, headline: null, run };
+    if (run.status === "failed" && run.error) {
+      const text = resultAuthFailed({ is_error: true, result: run.error })
+        ? "Claude's sign-in has run out. Open the session to sign in again."
+        : run.error;
+      return { kind: "error", text, headline: null, run };
+    }
+    if (run.status === "limit_hit") return { kind: "limit", text: run.error || "Hit a Claude usage limit.", headline: null, run };
     if (run.result?.trim()) return { kind: "result", text: run.result.trim(), headline: run.summary?.trim() || null, run };
   }
   return { kind: "none", text: "", headline: null, run: null };
@@ -109,6 +118,19 @@ export function runNeedingSummary(session: Session): AgentRun | null {
   const { kind, headline, run } = sessionSummary(session);
   if (kind !== "result" || headline || !run || run.status !== "succeeded" || run.task_id == null) return null;
   return ACTIVE_STATUSES.has(session.latest.status) ? null : run;
+}
+
+/** Whether a result event says the turn stopped at a Claude usage limit (older events only have the text). */
+export function resultHitLimit(p: { is_error?: boolean; limit_hit?: boolean; result?: string | null }): boolean {
+  return !!p.is_error && (p.limit_hit ?? /\bhit your\b.*\blimit\b/i.test(p.result ?? ""));
+}
+
+// What the CLI says when its sign-in ran out or is missing (older result events have only the text).
+const AUTH_TEXT = /\bfailed to authenticate\b|\bnot logged in\b|\bclaude auth login\b|\boauth token has expired\b|\binvalid api key\b/i;
+
+/** Whether a result event says Claude Code couldn't sign in, so the user has to sign in again. */
+export function resultAuthFailed(p: { is_error?: boolean; auth_failed?: boolean; result?: string | null }): boolean {
+  return !!p.is_error && (p.auth_failed ?? AUTH_TEXT.test(p.result ?? ""));
 }
 
 /** Flatten Markdown to one line of plain text for a preview. */

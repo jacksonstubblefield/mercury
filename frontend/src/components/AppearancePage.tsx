@@ -416,6 +416,7 @@ function Preview() {
           <span className="status waiting_approval">needs approval</span>
           <span className="status succeeded">succeeded</span>
           <span className="status failed">failed</span>
+          <span className="status limit_hit">limit hit</span>
           <span className="badge live">● 2</span>
           <span className="badge">5</span>
         </div>

@@ -143,10 +143,16 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished, l
 
 function OrganizeResult({ run, onOpen, onDismiss }: { run: AgentRun; onOpen: () => void; onDismiss: () => void }) {
   const ok = run.status === "succeeded";
-  const heading = ok ? "Organized" : run.status === "cancelled" ? "Organizing was cancelled" : "Organizing failed";
+  const heading = ok
+    ? "Organized"
+    : run.status === "cancelled"
+      ? "Organizing was cancelled"
+      : run.status === "limit_hit"
+        ? "Organizing hit a usage limit"
+        : "Organizing failed";
   const body = ok ? run.result : run.error;
   return (
-    <div className={`card organizer-result ${ok ? "" : "failed"}`}>
+    <div className={`card organizer-result ${ok ? "" : run.status === "limit_hit" ? "limit_hit" : "failed"}`}>
       <div className="row">
         <strong>{heading}</strong>
         {run.cost_usd != null && <span className="faint">${run.cost_usd.toFixed(2)}</span>}

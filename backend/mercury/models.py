@@ -54,6 +54,7 @@ class RunStatus(str, Enum):
     waiting_approval = "waiting_approval"
     succeeded = "succeeded"
     failed = "failed"
+    limit_hit = "limit_hit"  # failed because a Claude plan or rate limit was reached; try again once it resets
     cancelled = "cancelled"
 
 
@@ -564,6 +565,32 @@ class ClaudeUsage(SQLModel):
     retry_at: Optional[datetime] = None  # after a failure: when Anthropic will be asked again
 
 
+class ClaudeLogin(SQLModel):
+    """The in-app `claude auth login` (services/claude_auth.py)."""
+
+    state: Literal["idle", "running", "succeeded", "failed"]
+    url: Optional[str] = None  # the sign-in page, in case the browser didn't open
+    code_sent: bool = False  # the user pasted a code; waiting for the CLI to check it
+    message: Optional[str] = None  # why it failed
+
+
+class ClaudeAuthStatus(SQLModel):
+    """Who Claude Code (and so every agent run) is signed in as."""
+
+    signed_in: bool
+    expired: bool = False  # signed in once, but the sign-in reached its time limit
+    method: Optional[str] = None  # claude.ai, console, api key, ...
+    email: Optional[str] = None
+    plan: Optional[str] = None
+    expires_at: Optional[datetime] = None
+    error: Optional[str] = None  # the status couldn't be read
+    login: ClaudeLogin
+
+
+class ClaudeLoginCode(SQLModel):
+    code: str = Field(min_length=1, max_length=2000)
+
+
 # --------------------------------------------------------------------------- appearance
 
 _HEX_COLOR = re.compile(r"#[0-9a-fA-F]{6}")
@@ -708,3 +735,33 @@ class Preferences(SQLModel):
         description="Give agent sessions a web browser: Playwright driving the user's installed Google Chrome with "
         "a fresh, empty profile. Applies from the next message. Needs Node.js (npx).",
     )
+
+
+# --------------------------------------------------------------------------- commands
+
+
+CommandShell = Literal["powershell", "cmd", "bash"]
+
+
+class CommandStart(SQLModel):
+    """Run a shell command from a doc or a task's code block (services/commands.py, MER-43)."""
+
+    command: str
+    shell: CommandShell = "powershell"
+
+
+class CommandRunRead(SQLModel):
+    """A command started with the Run button on a code block, and its output since `since`."""
+
+    id: int
+    project_id: int
+    command: str
+    shell: CommandShell  # the shell it actually ran in (bash falls back to PowerShell without Git Bash)
+    cwd: str
+    status: Literal["running", "succeeded", "failed", "stopped"]
+    exit_code: Optional[int] = None
+    started_at: datetime
+    ended_at: Optional[datetime] = None
+    output: str = ""  # output from `since` on (ANSI codes removed)
+    total: int = 0  # characters of output so far: the next `since`
+    truncated: bool = False  # older output was dropped before `since`

@@ -151,7 +151,7 @@ export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page
                 title={`${project.name}: ${label}`}
               >
                 <span className={`session-state ${state}`} aria-hidden="true">
-                  {state === "done" ? "✓" : state === "failed" ? "!" : ""}
+                  {state === "done" ? "✓" : state === "failed" || state === "limit_hit" ? "!" : ""}
                 </span>
                 <span className="session-text">
                   <span className="name">{label}</span>

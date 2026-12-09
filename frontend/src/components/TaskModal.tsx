@@ -15,6 +15,7 @@ import { taskPrompt, taskRef } from "../refs";
 import { ancestorsOf, descendantIds, subtasksOf } from "../taskTree";
 import { TASK_COLUMNS, type AgentRun, type Task, type TaskPriority, type TaskStatus } from "../types";
 import { Markdown, TaskLinkContext, taskLinks } from "./Markdown";
+import { CommandsProvider, hasShellBlock } from "./RunnableCode";
 import { ImageStrip, MAX_IMAGES, MessageImages, usePastedImages } from "./PastedImages";
 
 const COLUMN_LABEL = new Map(TASK_COLUMNS.map((c) => [c.status, c.label]));
@@ -63,7 +64,8 @@ export function TaskModal({
   const [priority, setPriority] = useState<TaskPriority>(task.priority);
   const [parentId, setParentId] = useState<number | null>(task.parent_id);
   const [subtaskDraft, setSubtaskDraft] = useState("");
-  const [preview, setPreview] = useState(false);
+  // Shown rendered when it has a command to run (MER-43), so its Run button is right there.
+  const [preview, setPreview] = useState(() => hasShellBlock(task.description));
   // Pictures already saved on the task that are still kept, and new ones waiting for Save.
   const [kept, setKept] = useState<string[]>(task.images ?? []);
   const pasted = usePastedImages(MAX_IMAGES - kept.length, "one task");
@@ -272,7 +274,14 @@ export function TaskModal({
         </div>
         {preview ? (
           <div className="card" style={{ marginTop: 4, minHeight: 80 }} onDoubleClick={() => setPreview(false)}>
-            {description ? <Markdown>{description}</Markdown> : <span className="faint">Nothing yet.</span>}
+            {description ? (
+              // Shell code blocks get a Run button (MER-43).
+              <CommandsProvider projectId={task.project_id}>
+                <Markdown>{description}</Markdown>
+              </CommandsProvider>
+            ) : (
+              <span className="faint">Nothing yet.</span>
+            )}
           </div>
         ) : (
           <textarea style={{ minHeight: 220 }} value={description} onChange={(e) => setDescription(e.target.value)} />
@@ -490,7 +499,7 @@ function TaskSession({
         <div className="task-session-summary faint">{STATUS_NOTE[latest.status] ?? "No summary was recorded."}</div>
       )}
       {!active && summary.kind !== "none" && (
-        <div className={`task-session-summary ${summary.kind === "error" ? "error-text" : ""}`}>
+        <div className={`task-session-summary ${summary.kind === "error" ? "error-text" : summary.kind === "limit" ? "limit-text" : ""}`}>
           {expanded ? (
             <>
               {summary.headline && (

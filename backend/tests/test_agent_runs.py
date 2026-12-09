@@ -696,3 +696,122 @@ def test_edited_files_reports_which_still_exist(make_client, tmp_path):
     assert r.json() == {str(kept): True, str(gone): False, "rel.py": True, str(outside): False}
     assert client.get("/api/edited-files", params={"run_id": [run_id + 99]}).status_code == 404
     assert client.get("/api/edited-files").json() == {}
+
+
+class LimitClient(FakeClient):
+    """The CLI's reply when the plan's 5-hour limit is used up mid-run."""
+
+    async def receive_response(self):
+        yield SystemMessage(subtype="init", data={"session_id": "sess-1", "model": "claude-opus-5-5"})
+        text = "You've hit your 5-hour limit · resets 3:20pm (America/Chicago)"
+        yield AssistantMessage(content=[TextBlock(text=text)], model="<synthetic>", error="rate_limit")
+        yield ResultMessage(
+            subtype="success", duration_ms=10, duration_api_ms=8, is_error=True, num_turns=3,
+            session_id="sess-1", total_cost_usd=0.5, result=text,
+        )
+
+
+def test_run_that_hits_a_usage_limit_gets_its_own_status(make_client, tmp_path):
+    client = make_client(lambda opts: LimitClient(opts))
+    p, t = _setup(client, tmp_path)
+    run_id = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "task_id": t["id"]}).json()["id"]
+
+    run = _wait_for(client, run_id, {"limit_hit", "failed", "succeeded"})
+    assert run["status"] == "limit_hit"
+    assert run["error"].startswith("You've hit your 5-hour limit")
+    assert run["cost_usd"] == 0.5
+    result = next(e for e in client.get(f"/api/runs/{run_id}/events").json() if e["kind"] == "result")
+    assert result["payload"]["limit_hit"] is True
+    assert client.get(f"/api/tasks/{t['id']}").json()["status"] == "in_progress"  # not done, so not up for review
+
+    [attention] = client.get("/api/sessions/attention").json()
+    assert attention["status"] == "limit_hit" and attention["error"].startswith("You've hit")
+
+
+def test_older_limit_failures_are_relabelled_on_start(make_client, tmp_path):
+    from sqlalchemy import text
+
+    from mercury import db
+
+    client = make_client(lambda opts: LimitClient(opts))
+    p, _ = _setup(client, tmp_path)
+    limited = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()["id"]
+    _wait_for(client, limited, {"limit_hit"})
+    with db.get_engine().begin() as conn:  # as an older Mercury recorded it
+        conn.execute(text("UPDATE agentrun SET status = 'failed'"))
+        conn.execute(
+            text("INSERT INTO agentrun (prompt, permission_mode, project_id, status, error, created_at, purpose, images, seen)"
+                 " SELECT prompt, permission_mode, project_id, 'failed', 'Command failed', created_at, purpose, images, seen"
+                 " FROM agentrun")
+        )
+
+    db.init_db()
+
+    statuses = {r["id"]: r["status"] for r in client.get(f"/api/projects/{p['id']}/runs").json()}
+    assert statuses[limited] == "limit_hit"
+    assert sorted(statuses.values()) == ["failed", "limit_hit"]
+
+
+def test_hit_limit_signals():
+    from claude_agent_sdk import RateLimitEvent
+    from claude_agent_sdk.types import RateLimitInfo
+
+    from mercury.services.agent_runner import hit_limit
+
+    def result(text, status=None):
+        return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=True, num_turns=1,
+                             session_id="s", result=text, api_error_status=status)
+
+    assert hit_limit(AssistantMessage(content=[], model="m", error="rate_limit"))
+    assert not hit_limit(AssistantMessage(content=[], model="m", error="server_error"))
+    assert hit_limit(RateLimitEvent(rate_limit_info=RateLimitInfo(status="rejected"), uuid="u", session_id="s"))
+    assert not hit_limit(RateLimitEvent(rate_limit_info=RateLimitInfo(status="allowed_warning"), uuid="u", session_id="s"))
+    assert hit_limit(result("You've hit your weekly limit · resets Mon 9am"))
+    assert hit_limit(result("API Error", status=429))
+    assert not hit_limit(result("API Error: overloaded", status=529))
+
+
+EXPIRED_LOGIN = (
+    "Failed to authenticate: this login reached its time limit and cannot be renewed. Run `claude auth login` to sign "
+    "in again, or use `claude setup-token` and set CLAUDE_CODE_OAUTH_TOKEN for unattended jobs"
+)
+
+
+class SignedOutClient(FakeClient):
+    """The CLI's reply when its sign-in has run out (what MER-36's screenshot showed)."""
+
+    async def receive_response(self):
+        yield SystemMessage(subtype="init", data={"session_id": "sess-1", "model": "claude-opus-5-5"})
+        yield AssistantMessage(content=[TextBlock(text=EXPIRED_LOGIN)], model="<synthetic>", error="authentication_failed")
+        yield ResultMessage(
+            subtype="success", duration_ms=10, duration_api_ms=0, is_error=True, num_turns=1,
+            session_id="sess-1", total_cost_usd=0, result=EXPIRED_LOGIN,
+        )
+
+
+def test_run_that_cant_sign_in_says_so_on_its_result(make_client, tmp_path):
+    client = make_client(lambda opts: SignedOutClient(opts))
+    p, t = _setup(client, tmp_path)
+    run_id = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "task_id": t["id"]}).json()["id"]
+
+    run = _wait_for(client, run_id, {"failed", "succeeded", "limit_hit"})
+    assert run["status"] == "failed" and run["session_id"] == "sess-1"  # so a retry can follow up on it
+    result = next(e for e in client.get(f"/api/runs/{run_id}/events").json() if e["kind"] == "result")
+    assert result["payload"]["auth_failed"] is True
+    assert result["payload"]["limit_hit"] is False
+
+
+def test_auth_failed_signals():
+    from mercury.services.agent_runner import auth_failed
+
+    def result(text, status=None, is_error=True):
+        return ResultMessage(subtype="success", duration_ms=1, duration_api_ms=1, is_error=is_error, num_turns=1,
+                             session_id="s", result=text, api_error_status=status)
+
+    assert auth_failed(AssistantMessage(content=[], model="m", error="authentication_failed"))
+    assert not auth_failed(AssistantMessage(content=[], model="m", error="rate_limit"))
+    assert auth_failed(result(EXPIRED_LOGIN))
+    assert auth_failed(result("Not logged in · Please run /login"))
+    assert auth_failed(result("API Error", status=401))
+    assert not auth_failed(result("API Error: overloaded", status=529))
+    assert not auth_failed(result("Fixed the login page", is_error=False))

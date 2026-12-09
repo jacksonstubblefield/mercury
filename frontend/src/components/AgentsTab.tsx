@@ -1,7 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { api, ApiError } from "../api";
 import { timeAgo, useLoader, useMarkSeen, usePolling } from "../hooks";
-import { ACTIVE_STATUSES as ACTIVE, groupSessions, runLabel, type Session } from "../sessions";
+import { ACTIVE_STATUSES as ACTIVE, groupSessions, resultAuthFailed, resultHitLimit, runLabel, type Session } from "../sessions";
 import { taskPrompt, taskRef } from "../refs";
 import type {
   AgentEvent,
@@ -18,6 +18,7 @@ import { TASK_COLUMNS } from "../types";
 import { BUILT_IN_DEFAULT_MODE, MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, BUILT_IN_DEFAULT_MODEL, modelInfo, modelLabel } from "../agentModels";
 import { AttachButton } from "./AttachButton";
+import { ClaudeSignIn } from "./ClaudeSignIn";
 import { useSkillPicker } from "./SkillPicker";
 import { Markdown, TaskLinkContext, taskLinks } from "./Markdown";
 import { MoveOutButton } from "./MoveOutButton";
@@ -732,6 +733,10 @@ function SessionView({
 
   const onRun = useCallback((run: AgentRun) => setLive((prev) => ({ ...prev, [run.id]: run })), []);
 
+  /** After Claude's sign-in ran out and the user signed in again: carry on where the session stopped. */
+  const retry = useCallback(async () => onSent(await api.followUp(latest.id, RETRY_AFTER_SIGN_IN)), [latest.id, onSent]);
+  const canRetry = !active && !!latest.session_id;
+
   // ---- files Claude changed, gathered from each turn's edit tool calls
   const [editsByRun, setEditsByRun] = useState<Record<number, FileEdit[]>>({});
   const onEdits = useCallback((runId: number, edits: FileEdit[]) => setEditsByRun((prev) => ({ ...prev, [runId]: edits })), []);
@@ -955,6 +960,7 @@ function SessionView({
                 onEdits={onEdits}
                 onTasksChanged={onChanged}
                 onRestore={resumeFrom || active ? restore : undefined}
+                onRetry={canRetry && run.id === latest.id ? retry : undefined}
               />
             ))}
           </div>
@@ -1313,6 +1319,7 @@ function Turn({
   onEdits,
   onTasksChanged,
   onRestore,
+  onRetry,
 }: {
   run: AgentRun;
   first: boolean;
@@ -1322,6 +1329,8 @@ function Turn({
   onTasksChanged: () => void;
   /** Absent when the session can't take another message. */
   onRestore?: (prompt: string, images: string[]) => void;
+  /** Only on the session's last turn, once it's over: follow up after signing in again. */
+  onRetry?: () => Promise<void>;
 }) {
   const { events, connError, live } = useRunEvents(run, onRun);
 
@@ -1335,6 +1344,9 @@ function Turn({
   const decided = new Set(events.filter((e) => e.kind === "approval_decision").map((e) => e.payload.approval_id));
   const results = new Map(events.filter((e) => e.kind === "tool_result").map((e) => [e.payload.tool_use_id, e.payload]));
   const hasText = events.some((e) => e.kind === "text");
+  // When the sign-in ran out, the sign-in card says so: the CLI's own copy of the message would only repeat it.
+  const authText = events.find((e) => e.kind === "result" && resultAuthFailed(e.payload))?.payload.result;
+  const shown = authText ? events.filter((e) => !(e.kind === "text" && e.payload.text?.trim() === authText.trim())) : events;
   const active = ACTIVE.has(run.status);
   const asking = events.some(
     (e) => e.kind === "approval_request" && e.payload.tool_name === QUESTION_TOOL && !decided.has(e.payload.approval_id),
@@ -1358,7 +1370,7 @@ function Turn({
         {run.model && `${modelLabel(run.model)} · `}
         {modeInfo(run.permission_mode)?.label} · {timeAgo(run.created_at)}
       </UserMessage>
-      {events.map((e) => (
+      {shown.map((e) => (
         <EventItem
           key={e.seq}
           event={e}
@@ -1368,6 +1380,7 @@ function Turn({
           results={results}
           first={first}
           hasText={hasText}
+          onRetry={onRetry}
         />
       ))}
       {active && (
@@ -1435,6 +1448,7 @@ function EventItem({
   results,
   first,
   hasText,
+  onRetry,
 }: {
   event: AgentEvent;
   runId: number;
@@ -1444,6 +1458,7 @@ function EventItem({
   results: Map<string, Record<string, any>>;
   first: boolean; // first turn of the session
   hasText: boolean; // the turn has assistant text (so the result needn't repeat it)
+  onRetry?: () => Promise<void>;
 }) {
   const p = event.payload;
   switch (event.kind) {
@@ -1559,22 +1574,70 @@ function EventItem({
       const runCost = p.cost_usd !== undefined ? p.cost_usd : p.total_cost_usd;
       const cost = runCost != null ? ` · $${Number(runCost).toFixed(4)}` : "";
       const showText = p.result && (p.is_error || !hasText);
+      const limited = resultHitLimit(p);
+      if (resultAuthFailed(p)) return <SignInCard result={p.result} onRetry={onRetry} />;
       return (
-        <div className={p.is_error ? "ev-error" : "ev-done"}>
+        <div className={limited ? "ev-limit" : p.is_error ? "ev-error" : "ev-done"}>
           <div>
-            {p.is_error ? `✗ Finished with error (${p.subtype})` : "✓ Done"} · {p.num_turns} turns{cost}
+            {limited ? "Stopped at a usage limit" : p.is_error ? `✗ Finished with error (${p.subtype})` : "✓ Done"} ·{" "}
+            {p.num_turns} turns{cost}
           </div>
           {showText && <Markdown>{p.result}</Markdown>}
         </div>
       );
     }
     case "error":
+      // the SDK's bare "rate_limit": the agent's message and the result already say which limit and when it resets
+      if (p.message === "rate_limit") return null;
+      if (p.message === "authentication_failed") return null; // the result's sign-in card covers it
       return <div className="ev-error">{p.message}</div>;
     case "status":
       return <div className="ev-system">{p.message}</div>;
     default:
       return null;
   }
+}
+
+// ------------------------------------------------------------------------- sign-in ran out
+
+const RETRY_AFTER_SIGN_IN = "I've signed in to Claude again. Carry on where you left off.";
+
+/**
+ * A turn that stopped because Claude Code's sign-in ran out (or was never there). On the session's last
+ * turn the user can sign in again right here, then try again; earlier ones just say what happened.
+ */
+function SignInCard({ result, onRetry }: { result?: string | null; onRetry?: () => Promise<void> }) {
+  const [retrying, setRetrying] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  async function retry() {
+    if (!onRetry) return;
+    setError(null);
+    setRetrying(true);
+    try {
+      await onRetry();
+    } catch (e) {
+      setError(`Couldn't try again: ${errorText(e)}`);
+      setRetrying(false);
+    }
+  }
+
+  return (
+    <div className="ev-auth">
+      <div className="ev-auth-head">Claude needs you to sign in again</div>
+      {result && <div className="faint ev-auth-detail">{result}</div>}
+      {onRetry && (
+        <ClaudeSignIn
+          signedInAction={
+            <button className="btn primary small" disabled={retrying} onClick={() => void retry()}>
+              {retrying ? "Starting…" : "Try again"}
+            </button>
+          }
+        />
+      )}
+      {error && <p className="error-text">{error}</p>}
+    </div>
+  );
 }
 
 // ------------------------------------------------------------------------- tasks the agent created

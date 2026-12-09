@@ -4,6 +4,7 @@ import { timeAgo, useLoader, usePolling } from "../hooks";
 import { docRef } from "../refs";
 import type { DocListItem, Project } from "../types";
 import { DocLinkContext, Markdown, withoutDoc, type DocLinks } from "./Markdown";
+import { CommandsProvider } from "./RunnableCode";
 
 /**
  * Makes doc refs (MER-D3) in any Markdown below it open the doc in a read-only pop-up (MER-37).
@@ -119,7 +120,13 @@ function DocModal({
               </span>
             </div>
             <DocLinkContext.Provider value={links}>
-              {d.body.trim() ? <Markdown>{d.body}</Markdown> : <p className="faint">Empty doc.</p>}
+              {d.body.trim() ? (
+                <CommandsProvider projectId={d.project_id}>
+                  <Markdown>{d.body}</Markdown>
+                </CommandsProvider>
+              ) : (
+                <p className="faint">Empty doc.</p>
+              )}
             </DocLinkContext.Provider>
           </>
         )}

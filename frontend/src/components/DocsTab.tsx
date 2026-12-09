@@ -4,6 +4,7 @@ import { timeAgo, useLoader, usePolling } from "../hooks";
 import type { AgentRun, Doc, DocCollection, DocKind, DocListItem, DocSearchHit, DocSearchStatus, DocStatus, Project } from "../types";
 import { docRef } from "../refs";
 import { DocLinkContext, Markdown, withoutDoc } from "./Markdown";
+import { CommandsProvider } from "./RunnableCode";
 import { MemoryImportModal } from "./MemoryImportModal";
 import { MoveOutButton } from "./MoveOutButton";
 import { Organizer } from "./Organizer";
@@ -750,8 +751,11 @@ function DocEditor({
         <div className="card" style={{ flex: 1, overflow: "auto" }} onDoubleClick={() => setEditing(true)}>
           {body ? (
             // Refs to other docs (MER-D3) open them in a pop-up; the doc's own ref isn't a link.
+            // Shell code blocks get a Run button (MER-43).
             <DocLinkContext.Provider value={ownLinks}>
-              <Markdown>{body}</Markdown>
+              <CommandsProvider projectId={doc.project_id}>
+                <Markdown>{body}</Markdown>
+              </CommandsProvider>
             </DocLinkContext.Provider>
           ) : (
             <span className="faint">Empty doc. Double-click to edit.</span>

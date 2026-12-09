@@ -10,8 +10,10 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, config
 from .db import init_db
-from .routers import agents, appearance, docs, github, preferences, projects, source_control, tasks, usage
+from .routers import agents, appearance, claude_auth, commands, docs, github, preferences, projects, source_control, tasks, usage
 from .security import LocalOnlyMiddleware
+from .services import claude_auth as claude_auth_service
+from .services import commands as commands_service
 from .services import doc_summaries, embeddings
 from .services import preferences as preferences_store
 from .services.agent_runner import RunManager
@@ -39,6 +41,8 @@ def create_app(run_manager: RunManager | None = None) -> FastAPI:
         await indexer.stop()
         await summaries.stop()
         await runs.shutdown()
+        claude_auth_service.shutdown()  # don't leave a sign-in waiting with no one to finish it
+        commands_service.runner.shutdown()  # commands started from docs and tasks die with the backend
 
     app = FastAPI(title="Mercury", version=__version__, lifespan=lifespan)
     app.state.runs = runs
@@ -54,7 +58,7 @@ def create_app(run_manager: RunManager | None = None) -> FastAPI:
             "git_installed": shutil.which("git") is not None,
         }
 
-    for module in (projects, tasks, docs, github, source_control, agents, usage, appearance, preferences):
+    for module in (projects, tasks, docs, github, source_control, agents, usage, claude_auth, appearance, preferences, commands):
         app.include_router(module.router)
 
     dist = config.frontend_dist()

@@ -197,7 +197,7 @@ async def start_move_out(project_id: int, body: MoveOutRequest, session: Session
     return run
 
 
-_FINISHED_TO_REVIEW = [RunStatus.succeeded, RunStatus.failed]  # cancelled: the user stopped it, so they know
+_FINISHED_TO_REVIEW = [RunStatus.succeeded, RunStatus.failed, RunStatus.limit_hit]  # cancelled: the user stopped it, so they know
 
 
 def _excerpt(text: str | None, limit: int = 500) -> str | None:
@@ -249,7 +249,7 @@ def sessions_needing_attention(session: SessionDep, runs: RunsDep):
                 finished_at=run.finished_at,
             )
         )
-    rank = {RunStatus.waiting_approval: 0, RunStatus.succeeded: 1, RunStatus.failed: 1}
+    rank = {RunStatus.waiting_approval: 0, RunStatus.succeeded: 1, RunStatus.failed: 1, RunStatus.limit_hit: 1}
     out.sort(key=lambda a: (rank.get(a.status, 2), -a.run_id))
     return out
 

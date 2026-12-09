@@ -24,6 +24,9 @@
   --warn-bg: color-mix(in srgb, var(--warn) 16%, var(--bg));
   --err-bg: color-mix(in srgb, var(--err) 16%, var(--bg));
   --err-text: color-mix(in srgb, var(--err) 55%, var(--text));
+  /* a run stopped by a Claude usage limit: a failure, but not the agent's fault, so orange rather than red */
+  --limit: color-mix(in srgb, var(--warn) 50%, var(--err));
+  --limit-bg: color-mix(in srgb, var(--limit) 16%, var(--bg));
   --accent-bg: color-mix(in srgb, var(--accent) 20%, var(--bg));
   --accent-text: color-mix(in srgb, var(--accent) 65%, var(--text));
   --border-strong: color-mix(in srgb, var(--border) 70%, var(--text));
@@ -129,6 +132,7 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .session-detail.needs_you { color: var(--warn); }
 .session-detail.done { color: var(--ok); }
 .session-detail.failed { color: var(--err); }
+.session-detail.limit_hit { color: var(--limit); }
 .session-state {
   width: 14px; height: 14px; margin-top: 2px; flex-shrink: 0; border-radius: 50%;
   display: grid; place-items: center; font-size: 10px; font-weight: 700; line-height: 1;
@@ -137,6 +141,7 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .session-state.needs_you { background: var(--warn); animation: pulse 1.6s ease-in-out infinite; transform: scale(0.7); }
 .session-state.done { background: var(--ok-bg); color: var(--ok); }
 .session-state.failed { background: var(--err-bg); color: var(--err); }
+.session-state.limit_hit { background: var(--limit-bg); color: var(--limit); }
 
 /* main */
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; position: relative; }
@@ -162,6 +167,7 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .muted { color: var(--text-dim); }
 .faint { color: var(--text-faint); }
 .error-text { color: var(--err); }
+.limit-text { color: var(--limit); }
 .card {
   background: var(--bg-elev);
   border: 1px solid var(--border);
@@ -210,6 +216,7 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 @keyframes organizer-spin { to { transform: rotate(360deg); } }
 .organizer-result { padding: 10px 12px; font-size: 13px; }
 .organizer-result.failed { border-color: var(--err); }
+.organizer-result.limit_hit { border-color: var(--limit); }
 .organizer-summary { max-height: 240px; overflow-y: auto; margin-top: 6px; }
 .organizer-summary > :first-child { margin-top: 0; }
 .organizer-summary > :last-child { margin-bottom: 0; }
@@ -341,6 +348,24 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .markdown pre { background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: var(--radius-sm); }
 .markdown code { background: var(--bg); padding: 1px 4px; border-radius: 3px; }
 .markdown pre code { background: none; padding: 0; }
+/* Shell code blocks in docs and tasks that run with a click (MER-43). */
+.runnable-code { margin: 1em 0; }
+.runnable-code-block { position: relative; }
+.runnable-code-block > pre { margin: 0; padding-right: 76px; overflow-x: auto; }
+.runnable-code .code-actions { position: absolute; top: 6px; right: 6px; }
+.runnable-code .code-actions .btn { background: var(--bg-elev); }
+.command-output { border: 1px solid var(--border); border-top: none; border-radius: 0 0 var(--radius-sm) var(--radius-sm); background: var(--bg-elev); }
+.runnable-code:has(.command-output) .runnable-code-block > pre { border-radius: var(--radius-sm) var(--radius-sm) 0 0; }
+.command-output-head { display: flex; align-items: center; gap: 8px; padding: 4px 6px 4px 10px; font-size: 12px; min-width: 0; }
+.command-where { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.command-where code { font-size: 11px; }
+.command-status { font-weight: 600; white-space: nowrap; }
+.command-status.running { color: var(--accent); }
+.command-status.succeeded { color: var(--ok); }
+.command-status.failed { color: var(--err); }
+.command-status.stopped { color: var(--text-faint); }
+.markdown .command-output pre { margin: 0; border: none; border-top: 1px solid var(--border); border-radius: 0; max-height: 320px; overflow: auto; font-size: 12px; line-height: 1.45; white-space: pre-wrap; word-break: break-word; }
+.command-output-error { color: var(--err); font-size: 12px; margin-top: 4px; }
 /* A task ref (MER-12) that opens the task (MER-26). Inline code refs keep their code look. */
 .markdown a.task-ref { font-weight: 600; text-decoration: none; border-bottom: 1px dotted currentColor; }
 .markdown a.task-ref:hover { border-bottom-style: solid; }
@@ -363,6 +388,7 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .status.waiting_approval { background: var(--warn-bg); color: var(--warn); }
 .status.succeeded { background: var(--ok-bg); color: var(--ok); }
 .status.failed { background: var(--err-bg); color: var(--err); }
+.status.limit_hit { background: var(--limit-bg); color: var(--limit); }
 .status.cancelled { background: var(--bg-hover); color: var(--text-dim); }
 .run-view { display: flex; flex-direction: column; min-height: 0; background: var(--bg-elev); border: 1px solid var(--border); border-radius: var(--radius); }
 .run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid var(--border); font-size: 13px; container-type: inline-size; }
@@ -416,8 +442,8 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .msg-user.unread { background: transparent; border-style: dashed; }
 .msg-user.unread .msg-text { color: var(--text-dim); }
 .jump-latest { position: absolute; bottom: 12px; left: 50%; transform: translateX(-50%); box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4); }
-.ev-text .markdown > :first-child, .ev-error .markdown > :first-child { margin-top: 0; }
-.ev-text .markdown > :last-child, .ev-error .markdown > :last-child { margin-bottom: 0; }
+.ev-text .markdown > :first-child, .ev-error .markdown > :first-child, .ev-limit .markdown > :first-child { margin-top: 0; }
+.ev-text .markdown > :last-child, .ev-error .markdown > :last-child, .ev-limit .markdown > :last-child { margin-bottom: 0; }
 .ev-thinking { color: var(--text-faint); font-style: italic; white-space: pre-wrap; border-left: 2px solid var(--border); padding-left: 10px; }
 .ev-tool { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); }
 .ev-tool summary { padding: 6px 10px; cursor: pointer; font-family: var(--mono); font-size: 12.5px; color: var(--text-dim); }
@@ -443,6 +469,14 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .ev-answers { display: flex; flex-direction: column; gap: 6px; border-left: 2px solid var(--accent); padding-left: 10px; white-space: pre-wrap; }
 .ev-done { color: var(--ok); font-size: 12px; }
 .ev-error { border: 1px solid var(--err); background: var(--err-bg); border-radius: var(--radius-sm); padding: 10px 12px; }
+.ev-limit { border: 1px solid var(--limit); background: var(--limit-bg); color: var(--limit); border-radius: var(--radius-sm); padding: 10px 12px; }
+.ev-limit .markdown { color: var(--text); }
+.ev-auth { border: 1px solid var(--warn); background: var(--warn-bg); border-radius: var(--radius-sm); padding: 10px 12px; display: flex; flex-direction: column; gap: 8px; }
+.ev-auth-head { color: var(--warn); font-weight: 600; }
+.ev-auth-detail { font-size: 12px; }
+.signin { display: flex; flex-direction: column; gap: 8px; }
+.signin p { margin: 0; }
+.signin-code input { flex: 1; min-width: 0; }
 .ev-system { color: var(--text-faint); font-size: 12px; }
 .ev-working { display: flex; align-items: center; gap: 8px; color: var(--text-dim); font-size: 12px; }
 .pulse { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); animation: pulse 1.2s ease-in-out infinite; }

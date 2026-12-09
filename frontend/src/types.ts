@@ -3,7 +3,7 @@ export type ProjectStatus = "active" | "paused" | "archived";
 export type ProjectKind = "code" | "personal";
 export type TaskStatus = "backlog" | "todo" | "in_progress" | "review" | "done";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
-export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "cancelled";
+export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "limit_hit" | "cancelled";
 export type PermissionMode = "plan" | "default" | "acceptEdits" | "bypassPermissions";
 
 export interface Project {
@@ -402,6 +402,31 @@ export interface ClaudeUsage {
   retry_at: string | null;
 }
 
+/** The in-app `claude auth login`. Mirrors `ClaudeLogin` in models.py. */
+export interface ClaudeLogin {
+  state: "idle" | "running" | "succeeded" | "failed";
+  /** The sign-in page, in case the browser didn't open. */
+  url: string | null;
+  /** A pasted code is being checked. */
+  code_sent: boolean;
+  /** Why it failed. */
+  message: string | null;
+}
+
+/** Who Claude Code (and so every agent run) is signed in as. Mirrors `ClaudeAuthStatus` in models.py. */
+export interface ClaudeAuthStatus {
+  signed_in: boolean;
+  /** Signed in once, but the sign-in reached its time limit. */
+  expired: boolean;
+  method: string | null;
+  email: string | null;
+  plan: string | null;
+  expires_at: string | null;
+  /** The status couldn't be read. */
+  error: string | null;
+  login: ClaudeLogin;
+}
+
 /** A named palette. Mirrors `Theme` in models.py; system themes can't be changed or deleted. */
 export interface Theme {
   id: string;
@@ -448,4 +473,27 @@ export interface Preferences {
   archive_done_tasks_after_days: number;
   /** Agent sessions get a Chrome browser (Playwright MCP). Only the user can change this. */
   agent_browser: boolean;
+}
+
+/** The shell a code block's Run button uses (MER-43). Mirrors `CommandShell` in models.py. */
+export type CommandShell = "powershell" | "cmd" | "bash";
+
+/** A command started from a code block, with its output since `since`. Mirrors `CommandRunRead` in models.py. */
+export interface CommandRun {
+  id: number;
+  project_id: number;
+  command: string;
+  /** The shell it actually ran in: bash falls back to PowerShell where there's no Git Bash. */
+  shell: CommandShell;
+  cwd: string;
+  status: "running" | "succeeded" | "failed" | "stopped";
+  exit_code: number | null;
+  started_at: string;
+  ended_at: string | null;
+  /** Output from `since` on, without ANSI codes. */
+  output: string;
+  /** Characters of output so far: the next `since`. */
+  total: number;
+  /** Older output was dropped before `since`. */
+  truncated: boolean;
 }

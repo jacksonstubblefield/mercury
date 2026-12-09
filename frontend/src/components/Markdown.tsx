@@ -1,10 +1,12 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import type { Element, ElementContent } from "hast";
 import type { Nodes, Parent, PhrasingContent, Root } from "mdast";
 import { openExternal } from "../api";
 import { taskRef } from "../refs";
 import type { DocListItem, Task } from "../types";
+import { CommandContext, RunnableCode, shellFor } from "./RunnableCode";
 
 /**
  * Lets Markdown below it turn task refs (MER-12) into links that open the task (MER-26).
@@ -105,9 +107,26 @@ function RefLink({ title, onOpen, children }: { title: string; onOpen: () => voi
   );
 }
 
+function textOf(node: ElementContent): string {
+  if (node.type === "text") return node.value;
+  return node.type === "element" ? node.children.map(textOf).join("") : "";
+}
+
+/** A fenced block tagged with a shell language (```powershell, ```bash, ...): its shell and text. */
+function shellBlock(pre: Element | undefined) {
+  const code = pre?.children.find((c): c is Element => c.type === "element" && c.tagName === "code");
+  const classes = code?.properties.className;
+  const lang = Array.isArray(classes)
+    ? classes.map(String).find((c) => c.startsWith("language-"))?.slice("language-".length)
+    : undefined;
+  const shell = shellFor(lang);
+  return code && shell ? { shell, code: textOf(code) } : null;
+}
+
 export function Markdown({ children }: { children: string }) {
   const links = useContext(TaskLinkContext);
   const docLinks = useContext(DocLinkContext);
+  const commands = useContext(CommandContext);
   const key = links?.projectKey ?? docLinks?.projectKey;
   const plugins = useMemo(
     () => (key ? [remarkGfm, remarkRefs(key, !!links, !!docLinks)] : [remarkGfm]),
@@ -118,6 +137,16 @@ export function Markdown({ children }: { children: string }) {
       <ReactMarkdown
         remarkPlugins={plugins}
         components={{
+          pre: ({ node, children, ...props }) => {
+            const block = commands ? shellBlock(node) : null;
+            const pre = <pre {...props}>{children}</pre>;
+            if (!commands || !block?.code.trim()) return pre;
+            return (
+              <RunnableCode projectId={commands.projectId} shell={block.shell} code={block.code}>
+                {pre}
+              </RunnableCode>
+            );
+          },
           a: ({ href, children, ...props }) => {
             const attrs = props as Record<string, unknown>;
             const ref = attrs[TASK_ATTR];

@@ -3,7 +3,11 @@ import type {
   AgentModel,
   AgentRun,
   Appearance,
+  ClaudeAuthStatus,
+  ClaudeLogin,
   ClaudeUsage,
+  CommandRun,
+  CommandShell,
   DiffKind,
   GhIssue,
   GhPull,
@@ -79,6 +83,11 @@ export const api = {
   /** Changes only the given settings, so the Settings page and agents don't undo each other's changes. */
   updatePreferences: (changes: Partial<Preferences>) => patch<Preferences>("/api/preferences", changes),
 
+  claudeAuth: () => get<ClaudeAuthStatus>("/api/claude-auth"),
+  claudeLogin: () => get<ClaudeLogin>("/api/claude-auth/login"),
+  startClaudeLogin: () => post<ClaudeLogin>("/api/claude-auth/login"),
+  sendClaudeLoginCode: (code: string) => post<ClaudeLogin>("/api/claude-auth/login/code", { code }),
+  cancelClaudeLogin: () => post<ClaudeLogin>("/api/claude-auth/login/cancel"),
   claudeUsage: (refresh = false) => get<ClaudeUsage>(`/api/usage/claude-code${refresh ? "?refresh=true" : ""}`),
 
   projects: () => get<Project[]>("/api/projects"),
@@ -208,6 +217,12 @@ export const api = {
   /** Answer an agent's questions: question text -> answer. */
   answer: (runId: number, approvalId: string, answers: Record<string, string>) =>
     post(`/api/runs/${runId}/approvals/${approvalId}`, { allow: true, answers }),
+
+  /** Run a code block's command in the project's folder (MER-43); poll `command` for its output. */
+  runCommand: (projectId: number, command: string, shell: CommandShell) =>
+    post<CommandRun>(`/api/projects/${projectId}/commands`, { command, shell }),
+  command: (id: number, since: number) => get<CommandRun>(`/api/commands/${id}?since=${since}`),
+  stopCommand: (id: number, since: number) => post<CommandRun>(`/api/commands/${id}/stop?since=${since}`),
 
   streamUrl: (runId: number) => {
     const proto = location.protocol === "https:" ? "wss" : "ws";
