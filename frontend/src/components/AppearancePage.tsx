@@ -1,18 +1,22 @@
 import { useEffect, useState } from "react";
+import { api } from "../api";
 import {
   DEFAULT_APPEARANCE,
   DEFAULT_FONT_MONO,
   DEFAULT_FONT_UI,
   DEFAULT_RADIUS,
   DERIVED_TOKENS,
+  FALLBACK_THEME,
   TOKEN_GROUPS,
   findTheme,
   isHex,
   isLight,
   normalizeAppearance,
   paletteFromColor,
+  patchAppearance,
   resolveColors,
   setAppearance,
+  setThemes,
   useAppearance,
   type ColorToken,
   type TokenInfo,
@@ -53,28 +57,7 @@ export function AppearancePage() {
       <section className="content">
         <div className="appearance">
           <div className="appearance-main">
-            <div className="card">
-              <h3>Theme</h3>
-              <div className="preset-grid">
-                {themes.map((p) => (
-                  <PresetTile
-                    key={p.id}
-                    preset={p}
-                    active={p.id === a.preset}
-                    customized={p.id === a.preset && changed > 0}
-                    onPick={() => update({ preset: p.id, colors: {} })}
-                  />
-                ))}
-              </div>
-              {changed > 0 && (
-                <p className="faint appearance-note">
-                  Your color changes sit on top of {preset.name}. Picking a theme clears them.{" "}
-                  <button className="btn small ghost" onClick={() => update({ colors: {} })}>
-                    Clear changes
-                  </button>
-                </p>
-              )}
-            </div>
+            <ThemeCard appearance={a} themes={themes} />
 
             <OneColorCard current={colors["--accent"]} onApply={(preset, palette) => update({ preset, colors: palette })} />
 
@@ -148,10 +131,252 @@ export function AppearancePage() {
   );
 }
 
-function PresetTile({ preset, active, customized, onPick }: { preset: Theme; active: boolean; customized: boolean; onPick: () => void }) {
-  const c = preset.colors;
+/** The tokens a theme can hold; an override for anything else (say, from pasted JSON) isn't saved into one. */
+const THEME_TOKENS = new Set<string>(TOKEN_GROUPS.flatMap((g) => g.tokens.map((t) => t.key)));
+
+/**
+ * Pick a theme. Built-in themes can't be changed; the user's own can be edited (renamed, recolored) and deleted,
+ * and color changes on top of any theme can be saved as a new one.
+ */
+function ThemeCard({ appearance: a, themes }: { appearance: Appearance; themes: Theme[] }) {
+  const preset = findTheme(themes, a.preset);
+  const changed = Object.keys(a.colors).length;
+  const builtIn = themes.filter((t) => t.system);
+  const mine = themes.filter((t) => !t.system);
+  const [editingId, setEditingId] = useState<string | null>(null);
+  // Only while that theme is the active one: you edit a theme by changing the colors it shows.
+  const editing = editingId === preset.id && !preset.system ? preset : null;
+  const [naming, setNaming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const overrides = () => Object.fromEntries(Object.entries(a.colors).filter(([k]) => THEME_TOKENS.has(k)));
+
+  const run = async (fn: () => Promise<void>) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await fn();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const refresh = async () => setThemes(await api.themes());
+
+  const pick = (t: Theme) => {
+    setEditingId(null);
+    setNaming(false);
+    setError(null);
+    patchAppearance({ preset: t.id, colors: {} });
+  };
+
+  const edit = (t: Theme) => {
+    if (t.id !== a.preset) patchAppearance({ preset: t.id, colors: {} });
+    setEditingId(t.id);
+    setNaming(false);
+    setError(null);
+  };
+
+  const remove = (t: Theme) => {
+    const inUse = t.id === a.preset;
+    const note = inUse ? " You're using it, so Mercury goes back to Mercury Dark." : "";
+    if (!confirm(`Delete the theme "${t.name}"?${note}`)) return;
+    void run(async () => {
+      await api.deleteTheme(t.id);
+      if (inUse) patchAppearance({ preset: FALLBACK_THEME.id, colors: {} });
+      if (editingId === t.id) setEditingId(null);
+      await refresh();
+    });
+  };
+
+  /** Rename `t` and/or keep the current color changes in it. */
+  const saveInto = (t: Theme, name?: string) =>
+    run(async () => {
+      const colors = overrides();
+      await api.updateTheme(t.id, { ...(name ? { name } : {}), ...(Object.keys(colors).length ? { colors } : {}) });
+      // New theme colors first, then drop the overrides, so nothing flickers.
+      await refresh();
+      patchAppearance({ colors: {} });
+      setEditingId(null);
+    });
+
+  const saveAsNew = (name: string) =>
+    run(async () => {
+      const t = await api.createTheme({ name, colors: overrides(), based_on: preset.id });
+      await refresh();
+      patchAppearance({ preset: t.id, colors: {} });
+      setNaming(false);
+    });
+
+  const tile = (t: Theme, actions: boolean) => (
+    <PresetTile
+      key={t.id}
+      preset={t}
+      active={t.id === a.preset}
+      customized={t.id === a.preset && changed > 0}
+      onPick={() => pick(t)}
+      onEdit={actions ? () => edit(t) : undefined}
+      onDelete={actions ? () => remove(t) : undefined}
+      busy={busy}
+    />
+  );
+
   return (
-    <button className={`preset-tile ${active ? "active" : ""}`} onClick={onPick} title={`Use ${preset.name}`}>
+    <div className="card">
+      <h3>Theme</h3>
+      <div className="token-group-title">Built in</div>
+      <div className="preset-grid">{builtIn.map((t) => tile(t, false))}</div>
+      <div className="token-group-title theme-section">Your themes</div>
+      {mine.length > 0 ? (
+        <div className="preset-grid">{mine.map((t) => tile(t, true))}</div>
+      ) : (
+        <p className="faint appearance-note" style={{ marginTop: 0 }}>
+          None yet. Change some colors, then save them as a theme of your own.
+        </p>
+      )}
+
+      {editing ? (
+        <ThemeEditor
+          key={editing.id}
+          theme={editing}
+          changed={changed}
+          busy={busy}
+          onSave={(name) => void saveInto(editing, name)}
+          onDelete={() => remove(editing)}
+          onClose={() => setEditingId(null)}
+        />
+      ) : (
+        changed > 0 && (
+          <>
+            <p className="faint appearance-note">
+              Your color changes sit on top of {preset.name}. Picking a theme clears them, so save them to keep them.
+            </p>
+            <div className="row theme-actions">
+              {!preset.system && (
+                <button className="btn small" disabled={busy} onClick={() => void saveInto(preset)}>
+                  Save to {preset.name}
+                </button>
+              )}
+              <button className="btn small" disabled={busy} onClick={() => setNaming(true)}>
+                Save as new theme…
+              </button>
+              <button className="btn small ghost" onClick={() => patchAppearance({ colors: {} })}>
+                Clear changes
+              </button>
+            </div>
+            {naming && <NewThemeForm busy={busy} onSave={(name) => void saveAsNew(name)} onCancel={() => setNaming(false)} />}
+          </>
+        )
+      )}
+      {error && <p className="error-text appearance-note">{error}</p>}
+    </div>
+  );
+}
+
+function ThemeEditor({
+  theme,
+  changed,
+  busy,
+  onSave,
+  onDelete,
+  onClose,
+}: {
+  theme: Theme;
+  changed: number;
+  busy: boolean;
+  onSave: (name?: string) => void;
+  onDelete: () => void;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState(theme.name);
+  const clean = name.trim();
+  const renamed = clean !== "" && clean !== theme.name;
+  const canSave = !busy && (renamed || changed > 0);
+  const save = () => {
+    if (canSave) onSave(renamed ? clean : undefined);
+  };
+  return (
+    <div className="theme-editor">
+      <div className="row">
+        <strong>Editing {theme.name}</strong>
+        <span className="spacer" />
+        <button className="btn small ghost" onClick={onClose}>
+          Close
+        </button>
+      </div>
+      <label htmlFor="theme-name">Name</label>
+      <input
+        id="theme-name"
+        value={name}
+        maxLength={60}
+        onChange={(e) => setName(e.target.value)}
+        onKeyDown={(e) => e.key === "Enter" && save()}
+        style={{ width: "100%" }}
+      />
+      <p className="faint appearance-note">
+        Change its colors under Colors below; they show right away. Save keeps them in this theme.
+      </p>
+      <div className="row" style={{ marginTop: 10 }}>
+        <button className="btn primary" disabled={!canSave} onClick={save}>
+          {changed > 0 ? `Save ${changed} color change${changed === 1 ? "" : "s"}${renamed ? " and name" : ""}` : "Save"}
+        </button>
+        <span className="spacer" />
+        <button className="btn danger" disabled={busy} onClick={onDelete}>
+          Delete theme
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function NewThemeForm({ busy, onSave, onCancel }: { busy: boolean; onSave: (name: string) => void; onCancel: () => void }) {
+  const [name, setName] = useState("");
+  const clean = name.trim();
+  return (
+    <form
+      className="row theme-new"
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (clean && !busy) onSave(clean);
+      }}
+    >
+      <input autoFocus placeholder="Name your theme" value={name} maxLength={60} onChange={(e) => setName(e.target.value)} style={{ flex: 1 }} />
+      <button className="btn primary" type="submit" disabled={busy || !clean}>
+        Save theme
+      </button>
+      <button className="btn ghost" type="button" onClick={onCancel}>
+        Cancel
+      </button>
+    </form>
+  );
+}
+
+function PresetTile({
+  preset,
+  active,
+  customized,
+  onPick,
+  onEdit,
+  onDelete,
+  busy,
+}: {
+  preset: Theme;
+  active: boolean;
+  customized: boolean;
+  onPick: () => void;
+  onEdit?: () => void;
+  onDelete?: () => void;
+  busy: boolean;
+}) {
+  const c = preset.colors;
+  const button = (
+    <button
+      className={`preset-tile ${active ? "active" : ""}`}
+      onClick={onPick}
+      title={preset.system ? `Use ${preset.name} (built in, can't be changed)` : `Use ${preset.name}`}
+    >
       <span className="preset-swatch" style={{ background: c["--bg"], borderColor: c["--border"] }}>
         <span className="preset-side" style={{ background: c["--bg-elev"], borderColor: c["--border"] }}>
           <span style={{ background: c["--text-faint"] }} />
@@ -169,6 +394,24 @@ function PresetTile({ preset, active, customized, onPick }: { preset: Theme; act
         {customized && <span className="faint"> · changed</span>}
       </span>
     </button>
+  );
+  if (!onEdit && !onDelete) return button;
+  return (
+    <div className="preset-item">
+      {button}
+      <div className="preset-actions">
+        {onEdit && (
+          <button className="btn small ghost" disabled={busy} onClick={onEdit} title={`Rename or recolor ${preset.name}`}>
+            Edit
+          </button>
+        )}
+        {onDelete && (
+          <button className="btn small ghost danger" disabled={busy} onClick={onDelete} title={`Delete ${preset.name}`}>
+            Delete
+          </button>
+        )}
+      </div>
+    </div>
   );
 }
 

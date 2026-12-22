@@ -348,6 +348,11 @@ export function setAppearance(a: Appearance): void {
   }, SAVE_DELAY_MS);
 }
 
+/** Change only these parts of the current appearance (safe after an await, unlike a copy from render). */
+export function patchAppearance(patch: Partial<Appearance>): void {
+  setAppearance({ ...state.appearance, ...patch });
+}
+
 /** Use a new theme list (after creating, renaming or deleting one). */
 export function setThemes(themes: Theme[]): void {
   cache(THEMES_CACHE_KEY, themes);

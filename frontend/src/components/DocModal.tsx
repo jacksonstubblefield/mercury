@@ -3,7 +3,7 @@ import { api } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
 import { docRef } from "../refs";
 import type { DocListItem, Project } from "../types";
-import { DocLinkContext, Markdown, withoutDoc, type DocLinks } from "./Markdown";
+import { DocLinkContext, Markdown, TaskLinkContext, withoutDoc, type DocLinks, type TaskLinks } from "./Markdown";
 import { CommandsProvider } from "./RunnableCode";
 
 /**
@@ -73,6 +73,12 @@ function DocModal({
   const doc = useLoader(() => api.doc(docId), [docId]);
   // Refs to other docs switch the pop-up to them; its own ref isn't a link.
   const links = withoutDoc(useContext(DocLinkContext), docId);
+  // Task refs open the task over the tab (MER-39), in place of this pop-up rather than stacked on it.
+  const outerTasks = useContext(TaskLinkContext);
+  const taskLinks = useMemo<TaskLinks | null>(
+    () => outerTasks && { ...outerTasks, open: (t) => (onClose(), outerTasks.open(t)) },
+    [outerTasks, onClose],
+  );
   const d = doc.data;
   const replacement = d?.superseded_by ? docs.find((x) => x.id === d.superseded_by) : undefined;
 
@@ -120,6 +126,7 @@ function DocModal({
               </span>
             </div>
             <DocLinkContext.Provider value={links}>
+            <TaskLinkContext.Provider value={taskLinks}>
               {d.body.trim() ? (
                 <CommandsProvider projectId={d.project_id}>
                   <Markdown>{d.body}</Markdown>
@@ -127,6 +134,7 @@ function DocModal({
               ) : (
                 <p className="faint">Empty doc.</p>
               )}
+            </TaskLinkContext.Provider>
             </DocLinkContext.Provider>
           </>
         )}

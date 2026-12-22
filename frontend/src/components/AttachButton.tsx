@@ -8,40 +8,52 @@ function insertPaths(box: HTMLTextAreaElement, paths: string[]) {
 }
 
 /**
+ * `text` with `paths` added at the end, quoted, one per line. A blank line sets them off from the text
+ * before, unless that ends with paths already.
+ */
+export function appendPaths(text: string, paths: string[]): string {
+  const quoted = paths.map((p) => `"${p}"`).join("\n");
+  const rest = text.replace(/\s+$/, "");
+  if (!rest) return quoted;
+  return `${rest}${/(^|\n)"[^"\n]+"$/.test(rest) ? "\n" : "\n\n"}${quoted}`;
+}
+
+/**
  * "Attach" for a message box: pick files and add their paths to the message, for the agent to open
  * itself. Nothing is uploaded or copied. Needs the desktop shell, so it's absent in a plain browser.
+ * Pass `onPaths` to place the paths yourself instead.
  */
 export function AttachButton({
   textarea,
   onChange,
+  onPaths,
   className = "",
   disabled,
+  title = "Add a file's path to your message, for Claude to open",
 }: {
-  textarea: React.RefObject<HTMLTextAreaElement | null>;
+  textarea?: React.RefObject<HTMLTextAreaElement | null>;
   /** Gets the message box's new text. */
-  onChange: (text: string) => void;
+  onChange?: (text: string) => void;
+  onPaths?: (paths: string[]) => void;
   className?: string;
   disabled?: boolean;
+  title?: string;
 }) {
   if (!window.mercury?.pickFiles) return null;
 
   async function attach() {
     const paths = await window.mercury!.pickFiles();
-    const box = textarea.current; // gone if the user switched sessions in the meantime
-    if (!box || !paths.length) return;
+    if (!paths.length) return;
+    if (onPaths) return onPaths(paths);
+    const box = textarea?.current; // gone if the user switched sessions in the meantime
+    if (!box) return;
     insertPaths(box, paths);
-    onChange(box.value);
+    onChange?.(box.value);
     box.focus();
   }
 
   return (
-    <button
-      type="button"
-      className={`btn ${className}`}
-      disabled={disabled}
-      onClick={() => void attach()}
-      title="Add a file's path to your message, for Claude to open"
-    >
+    <button type="button" className={`btn ${className}`} disabled={disabled} onClick={() => void attach()} title={title}>
       📎 Attach
     </button>
   );

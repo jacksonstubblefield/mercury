@@ -235,6 +235,8 @@ export interface MercuryBridge {
   pickFolder(): Promise<string | null>;
   /** The full paths of the files the user picked; empty if they cancelled. */
   pickFiles(): Promise<string[]>;
+  /** The full path of a dropped or pasted file; "" when it has none (e.g. a screenshot from the clipboard). */
+  pathForFile?(file: File): string;
   openExternal(url: string): Promise<void>;
   /** Open an absolute file path in VS Code, in the window that has `folder` open (or a new one). */
   openInVSCode(file: string, folder: string | null): Promise<{ error?: string }>;

@@ -89,6 +89,13 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 /* App icon (scripts/make_icon.py, favicon-128.png). Smooth scaling on purpose: pixelated read as too harsh here (MER-13).
    Negative margins cancel the image's transparent padding so the symbol lines up with the padding and text. */
 .brand-icon { width: 44px; height: 44px; margin: -6px -4px -6px -8px; flex-shrink: 0; }
+.brand-link {
+  display: flex; padding: 0; margin: -6px -4px -6px -8px; border: 0; background: none; cursor: pointer;
+  border-radius: var(--radius-sm); flex-shrink: 0; transition: transform 0.15s ease;
+}
+.brand-link .brand-icon { margin: 0; }
+.brand-link:hover { transform: scale(1.08); }
+.brand-link:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .sidebar-section { padding: 4px 8px; overflow-y: auto; flex: 1; }
 .sidebar-heading { color: var(--text-faint); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; padding: 8px 8px 4px; }
 .project-item {
@@ -298,7 +305,8 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 
 /* docs */
 .docs { display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 16px; height: 100%; }
-.doc-list { overflow-y: auto; min-height: 0; }
+/* stable gutter: reserve the scrollbar's space so content doesn't shift left when it appears (MER-33) */
+.doc-list { overflow-y: auto; min-height: 0; scrollbar-gutter: stable; }
 .doc-search { width: 100%; margin-bottom: 4px; }
 .doc-search-status { font-size: 11px; margin: 0 2px 8px; }
 .doc-item { padding: 8px 10px; border-radius: var(--radius-sm); cursor: pointer; }
@@ -320,7 +328,8 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .doc-new-collection { margin-bottom: 8px; }
 .doc-new-collection input { width: 100%; }
 .doc-collection-description { width: 100%; font-size: 13px; resize: vertical; }
-.doc-collection-contents { flex: 1; overflow: auto; min-height: 0; }
+.doc-collection-contents { flex: 1; overflow: auto; min-height: 0; scrollbar-gutter: stable; }
+.doc-body { flex: 1; overflow: auto; scrollbar-gutter: stable; }
 .doc-retired-toggle { display: flex; gap: 6px; align-items: center; font-size: 12px; margin-top: 8px; cursor: pointer; }
 .doc-retired-toggle input { width: auto; }
 .doc-editor { display: flex; flex-direction: column; gap: 8px; min-height: 0; }
@@ -754,6 +763,12 @@ table.diff .sign { display: inline-block; width: 1.2em; color: var(--text-faint)
 .preset-body { flex: 1; display: flex; flex-direction: column; gap: 6px; padding: 9px 8px; }
 .preset-body .preset-btn { margin-top: auto; width: 40%; height: 10px; }
 .preset-name { font-size: 12.5px; padding: 0 2px; }
+.preset-item { display: flex; flex-direction: column; gap: 2px; }
+.preset-actions { display: flex; gap: 2px; }
+.theme-section { margin-top: 14px; }
+.theme-actions { flex-wrap: wrap; margin-top: 8px; }
+.theme-new { margin-top: 8px; }
+.theme-editor { margin-top: 12px; padding: 12px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--bg); }
 
 .color-input { display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0; }
 .color-input input[type="color"] {

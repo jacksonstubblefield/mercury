@@ -10,7 +10,8 @@ import { CommandContext, RunnableCode, shellFor } from "./RunnableCode";
 
 /**
  * Lets Markdown below it turn task refs (MER-12) into links that open the task (MER-26).
- * Views that can show a task (the Agents tab, the board, the task modal) provide it.
+ * Views that can show a task (the Agents tab, the board, the task modal) provide it, and ProjectView
+ * provides a fallback for the rest, such as docs (useProjectTaskLinks, MER-39).
  */
 export interface TaskLinks {
   projectKey: string;

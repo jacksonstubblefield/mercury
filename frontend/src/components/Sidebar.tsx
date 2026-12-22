@@ -1,4 +1,5 @@
 import { useState, type DragEvent } from "react";
+import { openExternal } from "../api";
 import { attentionDetail, attentionLabel, attentionState } from "../sessions";
 import type { Project, ProjectStatus, SessionAttention } from "../types";
 
@@ -134,7 +135,15 @@ export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page
   return (
     <aside className="sidebar">
       <div className="brand">
-        <img className="brand-icon" src="/favicon-128.png" alt="" /> Mercury
+        <button
+          className="brand-link"
+          onClick={() => openExternal("https://bindingofisaacrebirth.fandom.com/wiki/Mercurius")}
+          title="Mercurius"
+          aria-label="Mercurius"
+        >
+          <img className="brand-icon" src="/favicon-128.png" alt="" />
+        </button>
+        Mercury
       </div>
       {shown.length > 0 && (
         <div className="sidebar-sessions">

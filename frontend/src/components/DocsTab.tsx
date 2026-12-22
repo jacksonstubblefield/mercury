@@ -748,7 +748,7 @@ function DocEditor({
       {editing ? (
         <textarea autoFocus value={body} onChange={(e) => setBody(e.target.value)} placeholder="Write in Markdown…" />
       ) : (
-        <div className="card" style={{ flex: 1, overflow: "auto" }} onDoubleClick={() => setEditing(true)}>
+        <div className="card doc-body" onDoubleClick={() => setEditing(true)}>
           {body ? (
             // Refs to other docs (MER-D3) open them in a pop-up; the doc's own ref isn't a link.
             // Shell code blocks get a Run button (MER-43).

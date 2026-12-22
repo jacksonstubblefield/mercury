@@ -17,6 +17,7 @@ import { TASK_COLUMNS, type AgentRun, type Task, type TaskPriority, type TaskSta
 import { Markdown, TaskLinkContext, taskLinks } from "./Markdown";
 import { CommandsProvider, hasShellBlock } from "./RunnableCode";
 import { ImageStrip, MAX_IMAGES, MessageImages, usePastedImages } from "./PastedImages";
+import { appendPaths, AttachButton } from "./AttachButton";
 
 const COLUMN_LABEL = new Map(TASK_COLUMNS.map((c) => [c.status, c.label]));
 
@@ -205,11 +206,46 @@ export function TaskModal({
     (t) => void openTask(t),
   );
 
+  /**
+   * Files are attached by path (MER-42): Mercury runs on the same machine, so the agent opens them itself.
+   * The paths go at the end of the description, one per line.
+   */
+  function addPaths(paths: string[]) {
+    setDescription((d) => appendPaths(d, paths));
+  }
+
+  /** Paths of dropped or pasted files that aren't pictures (pictures are attached as before). */
+  function pathsOf(files: FileList): string[] {
+    const pathFor = window.mercury?.pathForFile;
+    if (!pathFor) return []; // a plain browser, or a desktop shell from before this change
+    return [...files].filter((f) => !f.type.startsWith("image/")).map((f) => pathFor(f)).filter(Boolean);
+  }
+
+  // Screenshots can be pasted or dropped anywhere in the modal; other files add their paths.
+  const dropHandlers = {
+    ...pasted.handlers,
+    onPaste: (e: React.ClipboardEvent) => {
+      const paths = e.clipboardData.types.includes("text/plain") ? [] : pathsOf(e.clipboardData.files);
+      if (paths.length) {
+        e.preventDefault();
+        addPaths(paths);
+      }
+      pasted.handlers.onPaste(e);
+    },
+    onDrop: (e: React.DragEvent) => {
+      const paths = pathsOf(e.dataTransfer.files);
+      if (paths.length) {
+        e.preventDefault();
+        addPaths(paths);
+      }
+      pasted.handlers.onDrop(e);
+    },
+  };
+
   return (
     <TaskLinkContext.Provider value={links}>
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
-      {/* Screenshots can be pasted or dropped anywhere in the modal. */}
-      <div className="modal" {...pasted.handlers}>
+      <div className="modal" {...dropHandlers}>
         <div className="row">
           <span className="task-crumbs faint">
             {ancestors.map((a) => (
@@ -268,6 +304,11 @@ export function TaskModal({
         <div className="row" style={{ marginTop: 10 }}>
           <label style={{ margin: 0 }}>Description (Markdown) — the agent sees this</label>
           <span className="spacer" />
+          <AttachButton
+            onPaths={addPaths}
+            className="small ghost"
+            title="Add files' paths to the description, for the agent to open (or drop files anywhere here)"
+          />
           <button className="btn small ghost" onClick={() => setPreview(!preview)}>
             {preview ? "Edit" : "Preview"}
           </button>
@@ -318,7 +359,10 @@ export function TaskModal({
             <ImageStrip images={pasted.images} onRemove={pasted.remove} />
           </div>
         ) : (
-          <p className="faint task-images-hint">Paste or drop screenshots anywhere here, or use Add….</p>
+          <p className="faint task-images-hint">
+            Paste or drop screenshots anywhere here, or use Add…. Dropped files that aren't pictures go into the
+            description as paths.
+          </p>
         )}
         {pasted.error && <p className="error-text">{pasted.error}</p>}
 

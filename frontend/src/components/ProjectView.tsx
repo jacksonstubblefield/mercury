@@ -6,8 +6,10 @@ import { BoardTab } from "./BoardTab";
 import { GitHubTab } from "./GitHubTab";
 import { DocLinksProvider } from "./DocModal";
 import { DocsTab } from "./DocsTab";
+import { TaskLinkContext } from "./Markdown";
 import { MoveOutButton } from "./MoveOutButton";
 import { OverviewTab } from "./OverviewTab";
+import { useProjectTaskLinks } from "./ProjectTaskLinks";
 import { ProjectForm } from "./ProjectForm";
 import { SourceControlTab } from "./SourceControlTab";
 
@@ -72,6 +74,17 @@ export function ProjectView({ project, onChanged, openSession, onOpenElsewhere }
     openRun(run.id, "open");
   }
 
+  // Task refs (MER-12) that no tab links itself, like those in docs, open the task in a pop-up (MER-39).
+  const taskPopup = useProjectTaskLinks(project, {
+    onRunAgent: runAgentOn,
+    onRunStarted: openStarted,
+    onMoveStarted: openStarted,
+    onOpenRun: (id) => {
+      onChanged();
+      openRun(id, "open");
+    },
+  });
+
   return (
     <>
       <header className="project-header">
@@ -104,7 +117,8 @@ export function ProjectView({ project, onChanged, openSession, onOpenElsewhere }
         </nav>
       </header>
 
-      {/* Doc refs (MER-D3) anywhere in the project open the doc in a pop-up. */}
+      {/* Doc refs (MER-D3) anywhere in the project open the doc in a pop-up; task refs too, where no tab links them. */}
+      <TaskLinkContext.Provider value={taskPopup.links}>
       <DocLinksProvider
         project={project}
         onOpenInDocs={(id) => {
@@ -139,7 +153,9 @@ export function ProjectView({ project, onChanged, openSession, onOpenElsewhere }
         {tab === "scm" && <SourceControlTab project={project} />}
         {tab === "github" && <GitHubTab project={project} onChanged={onChanged} />}
       </section>
+      {taskPopup.modal}
       </DocLinksProvider>
+      </TaskLinkContext.Provider>
 
       {editing && (
         <ProjectForm
