@@ -810,6 +810,14 @@ class RunManager:
             scratch.prepare_folder(project)
             personal.prepare_folder(project)
             scratch.prepare_cwd(run.cwd)
+            if run.model == "codex-default" or (run.model or "").startswith("gpt-"):
+                if run.purpose != RunPurpose.work:
+                    raise RuntimeError("The Codex prototype currently supports work sessions only.")
+                final = await self._execute_codex(run, project, task, parent, inbox)
+                self._update_run(run_id, finished_at=utcnow(), **final)
+                if final["status"] == RunStatus.succeeded:
+                    self._set_task_status(run.task_id, TaskStatus.review, {TaskStatus.in_progress})
+                return
             options = self._build_options(run, project, task, resume)
             client = self.client_factory(options)
             self._clients[run_id] = client
@@ -841,6 +849,121 @@ class RunManager:
             for aid in self.pending_approvals(run_id):
                 self._approvals.pop(aid, None)
             self._follow_move(run_id)
+
+    async def _execute_codex(
+        self, run: AgentRun, project: Project, task: Task | None, parent: AgentRun | None, inbox: _Inbox
+    ) -> dict[str, Any]:
+        """Small Codex runtime slice: local repo work, streamed transcript, and resumable follow-ups."""
+        from openai_codex import ApprovalMode, AsyncCodex, LocalImageInput, Sandbox, TextInput
+
+        cwd = run.cwd or project.repo_path
+        if not cwd:
+            raise RuntimeError("This project has no local repository folder.")
+        sandbox = Sandbox.read_only if run.permission_mode == PermissionMode.plan else Sandbox.workspace_write
+        codex_model = None if run.model == "codex-default" else run.model
+        instructions = (
+            "You are a coding agent running inside Mercury. Work only in the supplied project directory. "
+            "Use the available Codex file and command tools to complete the user's request. Mercury-specific "
+            "task, document, settings, browser, and approval tools are not connected in this prototype. "
+            "When finished, summarize the files changed and checks you ran.\n"
+            f"Project: {project.name}\n{project.description}"
+        )
+        if task is not None:
+            instructions += f"\nAssigned task: {task.title}\n{task.description}"
+        prompt = run.prompt
+
+        final_text = ""
+        num_turns = 0
+        session_id = parent.session_id if parent else None
+        self._emit(run.id, "status", {"message": "Starting OpenAI Codex…"})
+        self._emit(
+            run.id,
+            "status",
+            {"message": "Codex sandbox: Plan is read-only; other permission modes allow writes inside the workspace."},
+        )
+        async with AsyncCodex() as codex:
+            if session_id:
+                thread = await codex.thread_resume(
+                    session_id, cwd=cwd, model=codex_model, sandbox=sandbox, approval_mode=ApprovalMode.auto_review
+                )
+            else:
+                thread = await codex.thread_start(
+                    cwd=cwd,
+                    model=codex_model,
+                    sandbox=sandbox,
+                    approval_mode=ApprovalMode.auto_review,
+                    developer_instructions=instructions,
+                    thread_source="mercury",
+                )
+            session_id = thread.id
+            self._update_run(run.id, session_id=session_id)
+
+            next_prompt = prompt
+            next_images = run.images
+            while True:
+                turn_input: Any = next_prompt
+                if next_images:
+                    image_inputs = []
+                    for name in next_images:
+                        path = attachments.path_for(name)
+                        if path is None:
+                            raise RuntimeError(f"Attached image {name} is missing.")
+                        image_inputs.append(LocalImageInput(str(path)))
+                    turn_input = [*([TextInput(next_prompt)] if next_prompt else []), *image_inputs]
+                turn = await thread.turn(turn_input, cwd=cwd, model=codex_model, sandbox=sandbox)
+                turn_result = None
+                async for notification in turn.stream():
+                    method = notification.method
+                    payload = notification.payload
+                    if method == "item/agentMessage/delta":
+                        delta = getattr(payload, "delta", "")
+                        if delta:
+                            final_text += delta
+                            self._emit(run.id, "text", {"text": delta, "parent_tool_use_id": None})
+                    elif method in {"item/started", "item/completed"}:
+                        item = getattr(payload, "item", None)
+                        if item is None:
+                            continue
+                        data = item.model_dump(mode="json", by_alias=True)
+                        item_type = data.get("type", "")
+                        item_id = data.get("id", "")
+                        if item_type == "commandExecution":
+                            if method == "item/started":
+                                self._emit(run.id, "tool_use", {"id": item_id, "name": "Bash", "input": {"command": data.get("command", ""), "cwd": data.get("cwd", cwd)}})
+                            else:
+                                self._emit(run.id, "tool_result", {"tool_use_id": item_id, "content": _truncate(data.get("aggregatedOutput") or ""), "is_error": data.get("exitCode") not in (None, 0)})
+                        elif item_type == "fileChange":
+                            if method == "item/started":
+                                self._emit(run.id, "tool_use", {"id": item_id, "name": "FileChange", "input": {"changes": data.get("changes", [])}})
+                            else:
+                                self._emit(run.id, "tool_result", {"tool_use_id": item_id, "content": data.get("status", "completed"), "is_error": data.get("status") == "failed"})
+                        elif item_type == "mcpToolCall":
+                            if method == "item/started":
+                                self._emit(run.id, "tool_use", {"id": item_id, "name": data.get("tool", "MCP tool"), "input": data.get("arguments", {})})
+                            else:
+                                self._emit(run.id, "tool_result", {"tool_use_id": item_id, "content": _truncate(str(data.get("result", ""))), "is_error": data.get("status") == "failed"})
+                    elif method == "turn/completed":
+                        turn_result = payload.turn
+                num_turns += 1
+                if turn_result is None:
+                    raise RuntimeError("Codex ended the stream without a turn completion event.")
+                status = getattr(turn_result.status, "value", turn_result.status)
+                if status != "completed":
+                    detail = getattr(getattr(turn_result, "error", None), "message", None)
+                    raise RuntimeError(detail or f"Codex turn ended with status: {status}")
+
+                # Messages arriving during a Codex turn become the next turn on the same thread.
+                queued = list(inbox.queued.items())
+                if not queued:
+                    break
+                message_id, message = queued[0]
+                self._emit(run.id, "user_message", inbox.payload(message_id))
+                del inbox.queued[message_id]
+                next_prompt = message.prompt
+                next_images = message.images
+
+        self._emit(run.id, "result", {"subtype": "success", "is_error": False, "result": final_text, "num_turns": num_turns, "session_id": session_id})
+        return {"status": RunStatus.succeeded, "result": final_text, "session_id": session_id, "num_turns": num_turns}
 
     def _follow_move(self, run_id: int) -> None:
         """A scratch conversation that moved its work to a project, itself included, goes there once it's done."""

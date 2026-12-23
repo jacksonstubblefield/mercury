@@ -79,12 +79,13 @@ class PermissionMode(str, Enum):
 
 
 class AgentModel(str, Enum):
-    """Claude models offered for agent sessions. Mirror the list in frontend/src/agentModels.ts."""
+    """Models offered for agent sessions. Mirror the list in frontend/src/agentModels.ts."""
 
     opus_5_5 = "claude-opus-5-5"
     sonnet_5_5 = "claude-sonnet-5-5"
     haiku_5_5 = "claude-haiku-5-5"
     fable_5_2 = "claude-fable-5-2"
+    codex_default = "codex-default"
 
 
 # --------------------------------------------------------------------------- projects
@@ -705,7 +706,7 @@ class Preferences(SQLModel):
     )
     default_model: AgentModel = Field(
         default=AgentModel.opus_5_5,
-        description="Claude model preselected for new agent sessions in projects that don't set their own. "
+        description="Model preselected for new agent sessions in projects that don't set their own. "
         "The user can still pick another model for each session.",
     )
     agent_settings_access: AgentSettingsAccess = Field(

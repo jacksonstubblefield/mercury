@@ -6,6 +6,7 @@ export const AGENT_MODELS: { value: AgentModel; label: string; hint: string }[] 
   { value: "claude-sonnet-5-5", label: "Sonnet 5.5", hint: "Faster and cheaper; good for everyday changes." },
   { value: "claude-haiku-5-5", label: "Haiku 5.5", hint: "Fastest and cheapest; for small, well-defined tasks." },
   { value: "claude-fable-5-2", label: "Fable 5.2", hint: "Most capable, for the hardest work. Costs about twice as much as Opus." },
+  { value: "codex-default", label: "GPT (Codex default)", hint: "Uses the default model available to your signed-in Codex account." },
 ];
 
 /** Used until the saved preferences load. Mirrors `Preferences` in models.py. */

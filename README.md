@@ -14,7 +14,7 @@ A desktop app I use to keep track of my projects. Every project gets a board, do
 - **Projects**: point one at a local git repo. It picks up the GitHub repo from `origin`. Or make it a personal one for non-code stuff.
 - **Board**: kanban for tasks, which can have subtasks (and those can too). Hand a task to an agent and it moves itself along the board as the agent works on it. Old done tasks get archived. "I have some time" picks one thing to work on when I have a bit of time.
 - **Docs**: the project's memory. Agents read and write them as they go, so they don't start from zero every time. Search is local (keywords + a small embedding model). Shell commands in docs and tasks run with one click.
-- **Agents**: Claude Code sessions through the Agent SDK. Pick how much they can do without asking, approve stuff in the transcript, send messages while they work, attach files for them to look at, use my Claude skills (type `/`). Tasks they mention are clickable, and ones they spin off can go straight to a new agent with one click. Can give them a Chrome window to browse with, too.
+- **Agents**: Claude Code sessions through the Agent SDK, plus an experimental OpenAI Codex path for coding runs. Claude sessions support Mercury approvals, attachments, skills (type `/`), and the optional Chrome browser. The Codex slice supports repo work, transcript streaming, and resumable follow-ups; Mercury's project tools and approval UI are not connected to Codex yet.
 - **✨ Organize**: lets an agent clean up the board or docs so I don't have to.
 - **Source Control**: basically VS Code's git panel. It can write commit messages too. Any changed file opens in VS Code in one click.
 - **GitHub**: open PRs and issues, and can sync issues onto the board. Uses `gh`.
@@ -27,7 +27,7 @@ Grab `Mercury-Setup-<version>.exe` from [Releases](https://github.com/jacksonstu
 
 ## Running it from source
 
-You need Python 3.10+, Node 20+, git, and either a Claude Code login or `ANTHROPIC_API_KEY`. `gh` is optional (only the GitHub tab needs it).
+You need Python 3.10+, Node 20+, git, and either a Claude Code login or `ANTHROPIC_API_KEY`. To try GPT models, sign in to Codex separately with `codex login`. `gh` is optional (only the GitHub tab needs it).
 
 ```bash
 npm run setup   # once

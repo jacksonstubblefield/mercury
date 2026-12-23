@@ -448,8 +448,8 @@ export interface Appearance {
   radius: number | null;
 }
 
-/** Claude models offered for agent sessions. Mirrors `AgentModel` in models.py. */
-export type AgentModel = "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2";
+/** Models offered for agent sessions. Mirrors `AgentModel` in models.py. */
+export type AgentModel = "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-haiku-5-5" | "claude-fable-5-2" | "codex-default";
 
 /** How much of the settings agents may see and change. Mirrors `AgentSettingsAccess` in models.py. */
 export type AgentSettingsAccess = "off" | "read" | "change";

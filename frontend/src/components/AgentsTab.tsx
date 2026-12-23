@@ -1468,7 +1468,7 @@ function EventItem({
     case "user_message":
       return (
         <UserMessage prompt={p.prompt} images={p.images}>
-          Sent while Claude was working
+          Sent while the agent was working
         </UserMessage>
       );
     case "queued_message":
