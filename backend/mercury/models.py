@@ -78,6 +78,14 @@ class PermissionMode(str, Enum):
     bypassPermissions = "bypassPermissions"  # no approvals at all
 
 
+class RunWorkspace(str, Enum):
+    """Where a work session runs (MER-82). Worktrees only work in coding projects whose folder is a git repo
+    (services/workspaces.py); everything else uses the shared folder."""
+
+    shared = "shared"  # the project's own folder, shared with every other session (the default)
+    worktree = "worktree"  # its own git worktree on its own branch
+
+
 class AgentModel(str, Enum):
     """Claude models offered for agent sessions. Mirror the list in frontend/src/agentModels.ts."""
 
@@ -102,6 +110,11 @@ class ProjectBase(SQLModel):
     default_permission_mode: Optional[PermissionMode] = None
     # Preselected model for new agent sessions in this project. None: the app-wide default (Preferences).
     default_model: Optional[AgentModel] = None
+    # Where new work sessions run unless Set up run picks otherwise. Ignored where worktrees can't be used.
+    default_workspace: RunWorkspace = Field(default=RunWorkspace.shared, sa_column_kwargs={"server_default": "shared"})
+    # Run in every new worktree before its session starts, e.g. `npm run setup` (MER-86). None: nothing is run,
+    # and the agent is told dependencies aren't installed there.
+    worktree_setup: Optional[str] = None
 
 
 class Project(ProjectBase, table=True):
@@ -137,6 +150,8 @@ class ProjectUpdate(SQLModel):
     color: Optional[str] = None
     default_permission_mode: Optional[PermissionMode] = None  # send null to use the app default
     default_model: Optional[AgentModel] = None  # send null to use the app default
+    default_workspace: Optional[RunWorkspace] = None
+    worktree_setup: Optional[str] = None  # blank or null: none
 
 
 class ProjectOrder(SQLModel):
@@ -423,12 +438,23 @@ class AgentRun(AgentRunBase, table=True):
     # The folder the session runs in when that isn't the project's: one moved out of Scratch can still only be
     # resumed from where it started (services/move_out.py). Follow-ups keep their parent's.
     cwd: Optional[str] = None
+    # Shared folder or its own worktree: the request's choice, else the project's default (services/workspaces.py).
+    # Follow-ups keep their parent's; organizer and move-out runs always use the shared folder.
+    workspace: RunWorkspace = Field(default=RunWorkspace.shared, sa_column_kwargs={"server_default": "shared"})
+    # A worktree session's branch, and the main checkout's branch it started from (services/workspaces.py).
+    # Set when its first run starts, when cwd becomes the worktree; follow-ups keep their parent's.
+    branch: Optional[str] = None
+    base_branch: Optional[str] = None
     # Pasted images sent with the prompt: attachment names (see services/attachments.py).
     images: list[str] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
     result: Optional[str] = None
-    # One or two plain sentences on where the task stands after the session up to this run, for the
-    # task's session list (services/session_summaries.py). None until written; only task sessions get one.
+    # One or two plain sentences on where things stand after the session up to this run, for the task's
+    # session list (services/session_summaries.py). None until written; only finished work sessions get one.
     summary: Optional[str] = None
+    # The same session described for later agents (Did / Decided / Didn't work / Left lines), which they find
+    # with the search_sessions tool. Written in the same call as summary; None on sessions from before it, ""
+    # when it was written but Claude had nothing to put in it (so a backfill doesn't ask again).
+    agent_summary: Optional[str] = None
     error: Optional[str] = None
     # This run's own cost. The SDK reports a resumed session's running total (total_cost_usd), so a
     # follow-up's cost is that total minus the nearest earlier run's (session_cost_usd); see agent_runner.
@@ -446,6 +472,7 @@ class AgentRun(AgentRunBase, table=True):
 class AgentRunCreate(AgentRunBase):
     permission_mode: Optional[PermissionMode] = None  # None: the project's default, else the app's
     model: Optional[AgentModel] = None  # None: the project's default, else the app's
+    workspace: Optional[RunWorkspace] = None  # None: the project's default
     images: list[str] = []  # base64 PNG/JPEG/GIF/WebP; the type is read from the bytes
 
 
@@ -503,8 +530,20 @@ class AgentEvent(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utcnow)
 
 
+class SummaryBackfill(SQLModel):
+    """Writing the missing summaries of a project's older sessions (RunManager.backfill_summaries)."""
+
+    missing: int  # conversations whose newest summarizable run has no agent entry yet
+    running: bool = False
+    total: int = 0  # how many the current or last pass set out to write
+    done: int = 0
+    failed: int = 0
+    error: Optional[str] = None  # why the last pass stopped early
+
+
 class SessionAttention(SQLModel):
-    """A session shown in the sidebar: working, waiting on the user, or finished and not yet looked at."""
+    """A session shown in the sidebar: in Sessions (working, waiting on the user, or finished and not yet looked
+    at) or in Recent (the conversations the user had last)."""
 
     project_id: int
     root_run_id: int  # the session's first run; its prompt names the session
@@ -516,6 +555,7 @@ class SessionAttention(SQLModel):
     result: Optional[str] = None  # the start of the agent's wrap-up, when finished
     error: Optional[str] = None
     finished_at: Optional[datetime] = None
+    last_active_at: Optional[datetime] = None  # when the newest run finished, else started, else was created
 
 
 class ApprovalDecision(SQLModel):
@@ -538,6 +578,36 @@ class ScmCommit(SQLModel):
     # Stage every change first when nothing is staged (like VS Code's "smart commit").
     stage_all: bool = False
     push: bool = False
+
+
+class ScmSummarize(SQLModel):
+    """A diff the user is looking at, to explain in plain words. The UI sends the diff it shows."""
+
+    path: str
+    diff: str
+    # What kind of diff it is, e.g. "staged changes" or "Claude's edits in this session".
+    source: Optional[str] = None
+
+
+class WorktreeCommit(SQLModel):
+    """Commit everything uncommitted in a worktree session's folder (services/worktree_finish.py)."""
+
+    message: str
+
+
+class WorktreeRemove(SQLModel):
+    """Remove one of a project's leftover worktrees (services/worktree_cleanup.py): by its folder, or by branch
+    for a session's branch that has no worktree anymore."""
+
+    path: Optional[str] = None
+    branch: Optional[str] = None
+
+
+class WorktreePullRequest(SQLModel):
+    """Push a worktree session's branch and open a PR into its base. No title: gh fills it from the commits."""
+
+    title: str = ""
+    body: str = ""
 
 
 # --------------------------------------------------------------------------- Claude Code usage

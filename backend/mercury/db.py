@@ -97,10 +97,17 @@ _ADDED_COLUMNS = [
     # Filled in by task_archive.backfill (init_db).
     ("task", "done_at", "DATETIME"),
     ("agentrun", "summary", "VARCHAR"),
+    ("agentrun", "agent_summary", "VARCHAR"),
     ("agentrun", "cwd", "VARCHAR"),
     ("task", "parent_id", "INTEGER REFERENCES task (id) ON DELETE SET NULL"),
     # All 0 at first, so existing projects keep their alphabetical order until the user drags one.
     ("project", "position", "FLOAT NOT NULL DEFAULT 0"),
+    # Shared folder or worktree (MER-82). Existing projects and runs keep the shared folder.
+    ("project", "default_workspace", "VARCHAR(8) NOT NULL DEFAULT 'shared'"),
+    ("agentrun", "workspace", "VARCHAR(8) NOT NULL DEFAULT 'shared'"),
+    ("agentrun", "branch", "VARCHAR"),
+    ("agentrun", "base_branch", "VARCHAR"),
+    ("project", "worktree_setup", "VARCHAR"),
 ]
 
 

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException
 
-from ..models import Project, ScmCommit, ScmPaths
-from ..services import commit_message
+from ..models import Project, ScmCommit, ScmPaths, ScmSummarize
+from ..services import change_summary, commit_message
 from ..services import source_control as scm
 from ..services.gitinfo import GitError
 from .deps import RunsDep, SessionDep, get_project_or_404
@@ -151,3 +152,17 @@ async def generate_message(project_id: int, session: SessionDep, runs: RunsDep):
     except Exception as exc:  # SDK/CLI failures (not logged in, network, ...) become a readable error
         raise HTTPException(502, f"Couldn't generate a commit message: {exc}") from exc
     return {"message": message}
+
+
+@router.post("/summarize-change")
+async def summarize_change(project_id: int, body: ScmSummarize, session: SessionDep, runs: RunsDep):
+    """Explain one file's change. Works without git too: the session panel sends Claude's edits."""
+    project = get_project_or_404(session, project_id)
+    if not body.diff.strip():
+        raise HTTPException(409, "There are no changes to summarize.")
+    cwd = project.repo_path if project.repo_path and Path(project.repo_path).is_dir() else None
+    try:
+        summary = await change_summary.generate(body.path, body.diff, runs.client_factory, source=body.source, cwd=cwd)
+    except Exception as exc:  # SDK/CLI failures (not logged in, network, ...) become a readable error
+        raise HTTPException(502, f"Couldn't summarize the change: {exc}") from exc
+    return {"summary": summary}

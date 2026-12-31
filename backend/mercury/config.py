@@ -38,6 +38,9 @@ DEFAULT_AGENT_MODEL = os.environ.get("MERCURY_AGENT_MODEL", "claude-opus-5-5")
 # Model that writes commit messages in the Source Control tab. A fast model keeps the button snappy.
 COMMIT_MESSAGE_MODEL = os.environ.get("MERCURY_COMMIT_MESSAGE_MODEL", "claude-haiku-5-5")
 
+# Model behind the diff views' "Summarize" button, which explains one file's change.
+CHANGE_SUMMARY_MODEL = os.environ.get("MERCURY_CHANGE_SUMMARY_MODEL", "claude-haiku-5-5")
+
 # Model that writes the agent-facing summaries of docs.
 DOC_SUMMARY_MODEL = os.environ.get("MERCURY_DOC_SUMMARY_MODEL", "claude-haiku-5-5")
 

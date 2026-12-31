@@ -236,3 +236,38 @@ def test_generate_commit_message(make_client, tmp_path):
     fake = FakeMessageClient.instances[-1]
     assert "+hello" in fake.prompt and "greeting.txt" in fake.prompt
     assert fake.options.tools == [] and fake.options.setting_sources == []
+
+
+class FakeSummaryClient(FakeMessageClient):
+    async def receive_response(self):
+        yield ResultMessage(
+            subtype="success",
+            duration_ms=5,
+            duration_api_ms=4,
+            is_error=False,
+            num_turns=1,
+            session_id="s",
+            result="Adds a `greet` function.",
+        )
+
+
+def test_summarize_change(make_client, tmp_path):
+    client = make_client(FakeSummaryClient)
+    plain = tmp_path / "plain"  # no git needed: the UI sends the diff it shows
+    plain.mkdir()
+    pid = _project(client, plain)
+    url = f"/api/projects/{pid}/scm/summarize-change"
+
+    r = client.post(url, json={"path": "a.py", "diff": "  \n"})
+    assert r.status_code == 409
+
+    diff = "@@ -0,0 +1,2 @@\n+def greet():\n+    return 'hi'\n" + "+x\n" * 30_000
+    r = client.post(url, json={"path": "a.py", "diff": diff, "source": "Claude's edits in this session"})
+    assert r.status_code == 200, r.text
+    assert r.json()["summary"] == "Adds a `greet` function."
+
+    fake = FakeSummaryClient.instances[-1]
+    assert "File: a.py" in fake.prompt and "+def greet():" in fake.prompt and "Claude's edits" in fake.prompt
+    assert "[diff truncated]" in fake.prompt and len(fake.prompt) < 61_000
+    assert fake.options.tools == [] and fake.options.setting_sources == []
+    assert fake.options.cwd == str(plain)

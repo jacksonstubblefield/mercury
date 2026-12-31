@@ -127,7 +127,7 @@ export function ProjectView({ project, onChanged, openSession, onOpenElsewhere }
         }}
       >
       <section className="content">
-        {tab === "overview" && <OverviewTab project={project} onOpenRun={(id) => openRun(id, "open")} />}
+        {tab === "overview" && <OverviewTab project={project} onOpenRun={(id) => openRun(id, "open")} onOpenSourceControl={() => setTab("scm")} />}
         {tab === "board" && <BoardTab project={project} onRunAgent={runAgentOn} onOpenRun={openRun} onMoveStarted={openStarted} onChanged={onChanged} />}
         {tab === "docs" && (
           <DocsTab
@@ -150,8 +150,8 @@ export function ProjectView({ project, onChanged, openSession, onOpenElsewhere }
             onChanged={onChanged}
           />
         )}
-        {tab === "scm" && <SourceControlTab project={project} />}
-        {tab === "github" && <GitHubTab project={project} onChanged={onChanged} />}
+        {tab === "scm" && <SourceControlTab project={project} onOpenRun={(id) => openRun(id, "open")} />}
+        {tab === "github" && <GitHubTab project={project} onChanged={onChanged} onOpenSettings={() => setEditing(true)} onOpenSourceControl={() => setTab("scm")} />}
       </section>
       {taskPopup.modal}
       </DocLinksProvider>

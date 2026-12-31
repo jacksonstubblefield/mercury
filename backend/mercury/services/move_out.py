@@ -39,9 +39,7 @@ from ..models import (
     utcnow,
 )
 from . import doc_collections, doc_store, projects, refs, task_tree
-
-MAX_TITLE_CHARS = 80
-_EDIT_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit")
+from .session_index import chain_of, root_of, title_of, transcript  # noqa: F401  (conversations live there)
 
 
 class MoveError(ValueError):
@@ -53,34 +51,6 @@ def scratch_project(session: Session) -> Optional[Project]:
 
 
 # --------------------------------------------------------------------------- conversations
-
-
-def root_of(session: Session, run: AgentRun) -> AgentRun:
-    seen = {run.id}
-    while run.parent_run_id is not None and run.parent_run_id not in seen:
-        parent = session.get(AgentRun, run.parent_run_id)
-        if parent is None:
-            break
-        seen.add(parent.id)
-        run = parent
-    return run
-
-
-def chain_of(session: Session, run: AgentRun) -> list[AgentRun]:
-    """Every run of the conversation `run` is part of, oldest first."""
-    root = root_of(session, run)
-    found = {root.id: root}
-    frontier = [root.id]
-    while frontier:
-        children = session.exec(select(AgentRun).where(AgentRun.parent_run_id.in_(frontier))).all()
-        frontier = [c.id for c in children if c.id not in found]
-        found.update({c.id: c for c in children})
-    return [found[i] for i in sorted(found)]
-
-
-def title_of(run: AgentRun) -> str:
-    text = " ".join(run.prompt.split()) or "[pictures]"
-    return text if len(text) <= MAX_TITLE_CHARS else text[:MAX_TITLE_CHARS] + "…"
 
 
 def is_active(chain: list[AgentRun]) -> bool:
@@ -113,33 +83,6 @@ def sessions(session: Session, project_id: int) -> list[dict[str, Any]]:
             }
         )
     return out
-
-
-def transcript(session: Session, chain: list[AgentRun]) -> str:
-    """What was said in a conversation, and the files it edited, without the tool output."""
-    parts: list[str] = []
-    files: list[str] = []
-    for run in chain:
-        parts.append(f"## User\n{run.prompt.strip() or '[pictures]'}")
-        events = session.exec(
-            select(AgentEvent)
-            .where(AgentEvent.run_id == run.id, AgentEvent.kind.in_(["text", "user_message", "tool_use"]))
-            .order_by(AgentEvent.seq)
-        ).all()
-        for e in events:
-            payload = json.loads(e.payload)
-            if e.kind == "text" and not payload.get("parent_tool_use_id"):
-                parts.append(f"## Claude\n{payload['text'].strip()}")
-            elif e.kind == "user_message":
-                parts.append(f"## User\n{payload['prompt'].strip() or '[pictures]'}")
-            elif e.kind == "tool_use" and payload.get("name") in _EDIT_TOOLS:
-                tool_input = payload.get("input") or {}
-                path = tool_input.get("file_path") or tool_input.get("notebook_path")
-                if path and path not in files:
-                    files.append(path)
-    if files:
-        parts.append("## Files it wrote or edited\n" + "\n".join(f"- {f}" for f in files))
-    return "\n\n".join(parts)
 
 
 # --------------------------------------------------------------------------- projects

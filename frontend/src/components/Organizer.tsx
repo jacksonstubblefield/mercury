@@ -1,4 +1,5 @@
 import { type ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { api } from "../api";
 import { useMarkSeen } from "../hooks";
 import { ACTIVE_STATUSES } from "../sessions";
@@ -8,6 +9,11 @@ import { Markdown } from "./Markdown";
 type Target = "board" | "docs";
 
 const POLL_MS = 2000;
+
+const TITLES: Record<Target, string> = {
+  board: "Organize the board?",
+  docs: "Organize the docs?",
+};
 
 const HINTS: Record<Target, string> = {
   board:
@@ -37,6 +43,9 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished, l
   const [run, setRun] = useState<AgentRun | null>(null);
   const [finished, setFinished] = useState<AgentRun | null>(null);
   const [starting, setStarting] = useState(false);
+  // Organize starts an agent session, and the button sits on a board full of clicking and dragging,
+  // so it asks first (MER-49).
+  const [confirming, setConfirming] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const changed = useRef(onChanged);
   changed.current = onChanged;
@@ -94,6 +103,7 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished, l
   }, [active, poll]);
 
   async function start() {
+    setConfirming(false);
     setStarting(true);
     setError(null);
     setFinished(null);
@@ -115,7 +125,7 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished, l
           className="btn small organizer-btn"
           disabled={active || starting}
           title={HINTS[target]}
-          onClick={() => void start()}
+          onClick={() => setConfirming(true)}
         >
           {active ? (
             <>
@@ -136,8 +146,38 @@ export function Organizer({ project, target, onChanged, onOpenRun, onFinished, l
         {trailing}
         {error && <span className="error-text">{error}</span>}
       </div>
+      {confirming && (
+        <ConfirmOrganize target={target} onConfirm={() => void start()} onCancel={() => setConfirming(false)} />
+      )}
       {finished && <OrganizeResult run={finished} onOpen={() => onOpenRun(finished.id)} onDismiss={() => setFinished(null)} />}
     </div>
+  );
+}
+
+function ConfirmOrganize({ target, onConfirm, onCancel }: { target: Target; onConfirm: () => void; onCancel: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && onCancel();
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onCancel]);
+  // Portalled to <body> so the board's own layout can't clip or offset it.
+  return createPortal(
+    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onCancel()}>
+      <div className="modal organizer-confirm" role="dialog" aria-modal="true" aria-labelledby="organizer-confirm-title">
+        <h2 id="organizer-confirm-title">{TITLES[target]}</h2>
+        <p className="muted">{HINTS[target]}</p>
+        <p className="muted">This starts an agent session.</p>
+        <div className="modal-actions">
+          <button className="btn primary" autoFocus onClick={onConfirm}>
+            ✨ Organize
+          </button>
+          <button className="btn" onClick={onCancel}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </div>,
+    document.body,
   );
 }
 

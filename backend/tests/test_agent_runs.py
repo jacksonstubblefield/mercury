@@ -272,11 +272,14 @@ def test_runs_get_mercury_task_tools(make_client, tmp_path):
         "mcp__mercury__delete_collection",
         "mcp__mercury__get_settings",
         "mcp__mercury__get_appearance",
+        "mcp__mercury__search_sessions",
+        "mcp__mercury__read_session",
     }  # delete_doc, update_settings and the appearance changes are left to the approval rules
     assert "mcp__mercury__get_settings" in opts.system_prompt["append"]
     assert "get_appearance" in opts.system_prompt["append"]
     assert "mcp__mercury__list_tasks" in opts.system_prompt["append"]
     assert "mcp__mercury__browse_docs" in opts.system_prompt["append"]
+    assert "mcp__mercury__search_sessions" in opts.system_prompt["append"]
     assert "PreToolUse" in opts.hooks  # Claude Code memory stays read-only
 
 
@@ -615,6 +618,39 @@ def test_attention_shows_a_session_once_under_its_first_prompt(make_client, tmp_
     assert (items[0]["root_run_id"], items[0]["run_id"], items[0]["title"]) == (first["id"], second["id"], "start here")
 
 
+def test_recent_sessions_lists_the_latest_conversations_first(make_client, tmp_path):
+    client = make_client(lambda opts: FakeClient(opts))
+    p, _ = _setup(client, tmp_path)
+    assert client.get("/api/sessions/recent").json() == []
+
+    first = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "first chat"}).json()
+    _wait_for(client, first["id"], {"succeeded"})
+    second = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "second chat"}).json()
+    _wait_for(client, second["id"], {"succeeded"})
+    client.post(f"/api/runs/{first['id']}/seen")
+    client.post(f"/api/runs/{second['id']}/seen")
+
+    # Seen sessions stay in Recent (they leave the attention list), newest first.
+    items = client.get("/api/sessions/recent").json()
+    assert [(a["root_run_id"], a["title"], a["status"]) for a in items] == [
+        (second["id"], "second chat", "succeeded"),
+        (first["id"], "first chat", "succeeded"),
+    ]
+    assert items[0]["last_active_at"]
+
+    # A follow-up moves its session to the top, once, under its first prompt.
+    follow = client.post(f"/api/runs/{first['id']}/follow-up", json={"prompt": "and then"}).json()
+    _wait_for(client, follow["id"], {"succeeded"})
+    items = client.get("/api/sessions/recent").json()
+    assert [(a["root_run_id"], a["run_id"]) for a in items] == [(first["id"], follow["id"]), (second["id"], second["id"])]
+    assert items[0]["title"] == "first chat"
+    assert [a["root_run_id"] for a in client.get("/api/sessions/recent?limit=1").json()] == [first["id"]]
+
+    # Organizer runs aren't conversations.
+    assert client.post(f"/api/projects/{p['id']}/organize", json={"target": "board"}).status_code == 201
+    assert [a["root_run_id"] for a in client.get("/api/sessions/recent").json()] == [first["id"], second["id"]]
+
+
 QUESTIONS = {"questions": [{"question": "Which colour?", "header": "Colour", "options": [{"label": "Red"}, {"label": "Blue"}]}]}
 
 
@@ -815,3 +851,321 @@ def test_auth_failed_signals():
     assert auth_failed(result("API Error", status=401))
     assert not auth_failed(result("API Error: overloaded", status=529))
     assert not auth_failed(result("Fixed the login page", is_error=False))
+
+
+def _git(path, *args):
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-C", str(path), "-c", "user.name=Test", "-c", "user.email=test@example.com", *args],
+        check=True, capture_output=True, text=True,
+    ).stdout
+
+
+def _git_init(path, commit=True):
+    path.mkdir(parents=True, exist_ok=True)
+    _git(path, "init", "-q", "-b", "main")
+    if commit:
+        (path / "README.md").write_text("hello\n")
+        _git(path, "add", "README.md")
+        _git(path, "commit", "-q", "-m", "first")
+
+
+def test_workspace_defaults_to_shared_and_follows_the_project(make_client, tmp_path):
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    p, _ = _setup(client, repo)
+    assert p["default_workspace"] == "shared"
+    assert client.get(f"/api/projects/{p['id']}/worktree-support").json() == {
+        "available": True, "reason": None, "uncommitted": 0
+    }
+
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    assert run["workspace"] == "shared"
+    _wait_for(client, run["id"], {"succeeded"})
+
+    assert client.patch(f"/api/projects/{p['id']}", json={"default_workspace": "worktree"}).json()["default_workspace"] == "worktree"
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    assert run["workspace"] == "worktree"
+    _wait_for(client, run["id"], {"succeeded"})
+    follow = client.post(f"/api/runs/{run['id']}/follow-up", json={"prompt": "more"}).json()
+    assert follow["workspace"] == "worktree"  # a session stays where it started
+    _wait_for(client, follow["id"], {"succeeded"})
+
+    # Set up run's choice wins over the project's default.
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "shared"}).json()
+    assert run["workspace"] == "shared"
+    _wait_for(client, run["id"], {"succeeded"})
+
+    # Settings forms may send null: it leaves the default alone.
+    assert client.patch(f"/api/projects/{p['id']}", json={"default_workspace": None}).json()["default_workspace"] == "worktree"
+    assert client.patch(f"/api/projects/{p['id']}", json={"default_workspace": "elsewhere"}).status_code == 422
+
+
+def test_worktrees_need_a_git_repo_in_a_coding_project(make_client, tmp_path):
+    client = make_client(lambda opts: FakeClient(opts))
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    p = client.post("/api/projects", json={"name": "Plain", "repo_path": str(plain), "default_workspace": "worktree"}).json()
+    support = client.get(f"/api/projects/{p['id']}/worktree-support").json()
+    assert support["available"] is False and "git repository" in support["reason"]
+
+    # An explicit request is refused; the project's default quietly falls back to the shared folder.
+    r = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"})
+    assert r.status_code == 400 and "can't use worktrees" in r.json()["detail"]
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    assert run["workspace"] == "shared"
+    _wait_for(client, run["id"], {"succeeded"})
+
+    empty = tmp_path / "empty"
+    _git_init(empty, commit=False)
+    p = client.post("/api/projects", json={"name": "Empty", "repo_path": str(empty)}).json()
+    support = client.get(f"/api/projects/{p['id']}/worktree-support").json()
+    assert support["available"] is False and "no commits" in support["reason"]
+
+    personal_dir = tmp_path / "personal"
+    _git_init(personal_dir)
+    personal = client.post(
+        "/api/projects", json={"name": "Home", "kind": "personal", "repo_path": str(personal_dir)}
+    ).json()
+    assert client.get(f"/api/projects/{personal['id']}/worktree-support").json()["available"] is False
+
+    scratch = next(x for x in client.get("/api/projects").json() if x["scratch"])
+    assert client.get(f"/api/projects/{scratch['id']}/worktree-support").json()["available"] is False
+
+
+def test_worktree_session_gets_its_own_worktree_and_branch(make_client, tmp_path):
+    from pathlib import Path
+
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    (repo / "README.md").write_text("changed, not committed\n")
+    p, t = _setup(client, repo)
+    key = p["key"]
+    assert client.get(f"/api/projects/{p['id']}/worktree-support").json()["uncommitted"] == 1
+
+    run = client.post(
+        f"/api/projects/{p['id']}/runs", json={"prompt": "go", "task_id": t["id"], "workspace": "worktree"}
+    ).json()
+    run = _wait_for(client, run["id"], {"succeeded", "failed"})
+    assert run["status"] == "succeeded", run
+    folder = Path(tmp_path / "data" / "worktrees" / key / str(run["id"]))
+    assert Path(run["cwd"]) == folder and folder.is_dir()
+    assert run["branch"] == f"mercury/{key}-{t['number']}" and run["base_branch"] == "main"
+    assert (folder / "README.md").read_text() == "hello\n"  # the last commit, not the main folder's edit
+    assert _git(folder, "branch", "--show-current").strip() == run["branch"]
+    assert _git(repo, "branch", "--show-current").strip() == "main"  # the main checkout didn't move
+
+    opts = FakeClient.instances[-1].options
+    assert Path(opts.cwd) == folder
+    assert not getattr(opts, "add_dirs", None)  # the main checkout isn't handed to the agent
+    append = opts.system_prompt["append"]
+    assert "own git worktree" in append and run["branch"] in append and "leave it alone" in append
+    assert "started in Mercury's Scratch space" not in append
+    events = client.get(f"/api/runs/{run['id']}/events").json()
+    messages = [e["payload"].get("message", "") for e in events if e["kind"] == "status"]
+    assert any(run["branch"] in m for m in messages)
+    assert any("1 uncommitted change." in m for m in messages)
+
+    # A follow-up continues in the same worktree, on the same branch.
+    follow = client.post(f"/api/runs/{run['id']}/follow-up", json={"prompt": "more"}).json()
+    follow = _wait_for(client, follow["id"], {"succeeded", "failed"})
+    assert follow["status"] == "succeeded", follow
+    assert (follow["cwd"], follow["branch"]) == (run["cwd"], run["branch"])
+    assert Path(FakeClient.instances[-1].options.cwd) == folder
+    assert not (tmp_path / "data" / "worktrees" / key / str(follow["id"])).exists()
+
+    # A second session on the same task gets a branch of its own; one without a task is named after the run.
+    again = client.post(
+        f"/api/projects/{p['id']}/runs", json={"prompt": "go", "task_id": t["id"], "workspace": "worktree"}
+    ).json()
+    again = _wait_for(client, again["id"], {"succeeded", "failed"})
+    assert again["branch"] == f"mercury/{key}-{t['number']}-{again['id']}"
+    loose = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+    loose = _wait_for(client, loose["id"], {"succeeded", "failed"})
+    assert loose["branch"] == f"mercury/run-{loose['id']}"
+
+    # Shared-folder sessions are unchanged.
+    shared = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    shared = _wait_for(client, shared["id"], {"succeeded"})
+    assert shared["cwd"] is None and shared["branch"] is None
+
+
+def test_worktree_of_a_project_inside_a_bigger_repo(make_client, tmp_path):
+    from pathlib import Path
+
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    (repo / "app").mkdir()
+    (repo / "app" / "main.py").write_text("print(1)\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "app")
+    p = client.post("/api/projects", json={"name": "App", "repo_path": str(repo / "app")}).json()
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+    run = _wait_for(client, run["id"], {"succeeded", "failed"})
+    assert run["status"] == "succeeded", run
+    assert Path(run["cwd"]) == tmp_path / "data" / "worktrees" / p["key"] / str(run["id"]) / "app"
+    assert (Path(run["cwd"]) / "main.py").is_file()
+
+
+def test_a_gone_worktree_fails_the_follow_up_clearly(make_client, tmp_path):
+    import shutil
+
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    p, _ = _setup(client, repo)
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+    run = _wait_for(client, run["id"], {"succeeded", "failed"})
+    shutil.rmtree(run["cwd"])
+    follow = client.post(f"/api/runs/{run['id']}/follow-up", json={"prompt": "more"}).json()
+    follow = _wait_for(client, follow["id"], {"succeeded", "failed"})
+    assert follow["status"] == "failed" and "worktree is gone" in follow["error"]
+
+
+# --------------------------------------------------------------------------- worktree setup (MER-86)
+
+
+def _py(code: str) -> str:
+    """A shell command running `code` with this Python (works in cmd and bash)."""
+    import sys
+
+    return f'"{sys.executable}" -c "{code}"'
+
+
+def _status_events(client, run_id):
+    return [e["payload"] for e in client.get(f"/api/runs/{run_id}/events").json() if e["kind"] == "status"]
+
+
+def test_worktree_setup_command_runs_before_the_agent(make_client, tmp_path):
+    from pathlib import Path
+
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    p, _ = _setup(client, repo)
+    assert p["worktree_setup"] is None
+    command = _py("open('setup-done.txt', 'w').write('ok')")
+    p = client.patch(f"/api/projects/{p['id']}", json={"worktree_setup": f"  {command}  "}).json()
+    assert p["worktree_setup"] == command  # trimmed
+
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+    run = _wait_for(client, run["id"], {"succeeded", "failed"}, timeout=30)
+    assert run["status"] == "succeeded", run
+    assert (Path(run["cwd"]) / "setup-done.txt").read_text() == "ok"  # it ran in the worktree
+    statuses = _status_events(client, run["id"])
+    assert any(s["message"] == f"Setting up the worktree: {command}" for s in statuses)
+    done = next(s for s in statuses if s["message"].startswith("Set up the worktree with"))
+    assert not done.get("warning")
+    append = FakeClient.instances[-1].options.system_prompt["append"]
+    assert "dependencies should be installed" in append and command in append
+    assert "dev servers" in append and "stop the ones you start" in append
+
+    # A follow-up doesn't run it again, but is told it ran.
+    (Path(run["cwd"]) / "setup-done.txt").unlink()
+    follow = client.post(f"/api/runs/{run['id']}/follow-up", json={"prompt": "more"}).json()
+    follow = _wait_for(client, follow["id"], {"succeeded", "failed"}, timeout=30)
+    assert not (Path(run["cwd"]) / "setup-done.txt").exists()
+    assert "When the worktree was made, Mercury ran" in FakeClient.instances[-1].options.system_prompt["append"]
+
+    # Shared-folder sessions don't run it.
+    shared = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go"}).json()
+    _wait_for(client, shared["id"], {"succeeded"})
+    assert not (repo / "setup-done.txt").exists()
+    assert "own git worktree" not in FakeClient.instances[-1].options.system_prompt["append"]
+
+    # Blank clears it; a huge one is refused.
+    assert client.patch(f"/api/projects/{p['id']}", json={"worktree_setup": "   "}).json()["worktree_setup"] is None
+    assert client.patch(f"/api/projects/{p['id']}", json={"worktree_setup": "x" * 5000}).status_code == 400
+
+
+def test_a_failed_worktree_setup_warns_but_the_session_goes_on(make_client, tmp_path):
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    command = _py("import sys; print('npm ERR! broken'); sys.exit(3)")
+    p = client.post(
+        "/api/projects", json={"name": "Demo", "repo_path": str(repo), "worktree_setup": command}
+    ).json()
+    assert p["worktree_setup"] == command
+
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+    run = _wait_for(client, run["id"], {"succeeded", "failed"}, timeout=30)
+    assert run["status"] == "succeeded", run
+    failed = next(s for s in _status_events(client, run["id"]) if "failed with exit code 3" in s["message"])
+    assert failed["warning"] is True and "npm ERR! broken" in failed["output"]
+    append = FakeClient.instances[-1].options.system_prompt["append"]
+    assert "failed with exit code 3" in append and "npm ERR! broken" in append
+
+
+def test_no_worktree_setup_tells_the_agent_to_install_only_when_needed(make_client, tmp_path):
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    p, _ = _setup(client, repo)
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+    run = _wait_for(client, run["id"], {"succeeded", "failed"})
+    assert not any("Setting up" in s["message"] for s in _status_events(client, run["id"]))
+    append = FakeClient.instances[-1].options.system_prompt["append"]
+    assert "Installed dependencies (like node_modules or a .venv) aren't here" in append
+
+
+def test_cancelling_during_worktree_setup_stops_the_command(make_client, tmp_path):
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    client = make_client(lambda opts: FakeClient(opts))
+    repo = tmp_path / "repo"
+    _git_init(repo)
+    command = _py("import os, time; open('pid.txt', 'w').write(str(os.getpid())); time.sleep(60)")
+    p = client.post("/api/projects", json={"name": "Demo", "repo_path": str(repo), "worktree_setup": command}).json()
+    run = client.post(f"/api/projects/{p['id']}/runs", json={"prompt": "go", "workspace": "worktree"}).json()
+
+    deadline = time.time() + 20
+    pid_file = None
+    while time.time() < deadline:
+        cwd = client.get(f"/api/runs/{run['id']}").json()["cwd"]
+        if cwd and (Path(cwd) / "pid.txt").is_file() and (Path(cwd) / "pid.txt").read_text():
+            pid_file = Path(cwd) / "pid.txt"
+            break
+        time.sleep(0.05)
+    assert pid_file, "the setup command never started"
+    pid = int(pid_file.read_text())
+
+    assert client.post(f"/api/runs/{run['id']}/cancel").status_code == 200
+    run = _wait_for(client, run["id"], {"cancelled", "failed", "succeeded"}, timeout=10)
+    assert run["status"] == "cancelled"
+
+    def alive() -> bool:
+        if sys.platform == "win32":
+            out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+            return str(pid) in out
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            return False
+        return True
+
+    deadline = time.time() + 10
+    while alive() and time.time() < deadline:
+        time.sleep(0.1)
+    assert not alive()
+
+
+def test_wait_setup_stops_a_command_that_runs_too_long(tmp_path):
+    import os
+
+    from mercury.services import workspaces
+
+    command = _py("import time; print('working'); time.sleep(60)")
+    proc, script = workspaces.start_setup(command, str(tmp_path))
+    result = workspaces.wait_setup(proc, command, script, timeout=1.5)
+    assert not result.ok and result.exit_code is None
+    assert "stopped after" in result.tail
+    assert "didn't finish" in result.describe()
+    assert script is None or not os.path.exists(script)

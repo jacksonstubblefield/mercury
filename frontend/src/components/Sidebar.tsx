@@ -1,5 +1,6 @@
 import { useState, type DragEvent } from "react";
 import { openExternal } from "../api";
+import { timeAgo } from "../hooks";
 import { attentionDetail, attentionLabel, attentionState } from "../sessions";
 import type { Project, ProjectStatus, SessionAttention } from "../types";
 
@@ -10,6 +11,10 @@ const GROUPS: { status: ProjectStatus; label: string }[] = [
 ];
 
 export type Page = "usage" | "appearance" | "settings";
+
+/** How many conversations the Recent list shows, after leaving out the ones already under Sessions. */
+const RECENT_SHOWN = 5;
+const RECENT_COLLAPSED_KEY = "mercury.recentCollapsed";
 
 interface Props {
   projects: Project[];
@@ -23,12 +28,23 @@ interface Props {
   onOpenPage: (page: Page) => void;
   /** Sessions that are running, waiting on the user, or finished and not yet looked at. */
   sessions: SessionAttention[];
+  /** The conversations the user had last (running, then most recently finished), whatever their state. */
+  recent: SessionAttention[];
   onOpenSession: (session: SessionAttention) => void;
 }
 
-export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page, onOpenPage, sessions, onOpenSession }: Props) {
+export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page, onOpenPage, sessions, recent, onOpenSession }: Props) {
   const byId = new Map(projects.map((p) => [p.id, p]));
   const shown = sessions.filter((s) => byId.has(s.project_id));
+  // Recent leaves out what Sessions already lists, so a conversation shows once.
+  const inSessions = new Set(shown.map((s) => s.root_run_id));
+  const recentShown = recent.filter((s) => byId.has(s.project_id) && !inSessions.has(s.root_run_id)).slice(0, RECENT_SHOWN);
+  const [recentCollapsed, setRecentCollapsed] = useState(() => localStorage.getItem(RECENT_COLLAPSED_KEY) === "1");
+  function toggleRecent() {
+    const next = !recentCollapsed;
+    setRecentCollapsed(next);
+    localStorage.setItem(RECENT_COLLAPSED_KEY, next ? "1" : "0");
+  }
   // Scratch is pinned below the user's projects, just above the app pages, apart from their status groups.
   const scratch = projects.find((p) => p.scratch);
 
@@ -145,9 +161,9 @@ export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page
         </button>
         Mercury
       </div>
-      {shown.length > 0 && (
+      {(shown.length > 0 || recentShown.length > 0) && (
         <div className="sidebar-sessions">
-          <div className="sidebar-heading">Sessions</div>
+          {shown.length > 0 && <div className="sidebar-heading">Sessions</div>}
           {shown.map((s) => {
             const project = byId.get(s.project_id)!;
             const state = attentionState(s);
@@ -173,6 +189,46 @@ export function Sidebar({ projects, selectedId, onSelect, onNew, onReorder, page
               </div>
             );
           })}
+          {recentShown.length > 0 && (
+            <>
+              <button
+                className="sidebar-heading sidebar-toggle"
+                onClick={toggleRecent}
+                aria-expanded={!recentCollapsed}
+                title={recentCollapsed ? "Show your recent conversations" : "Hide your recent conversations"}
+              >
+                <svg className={`sidebar-caret ${recentCollapsed ? "collapsed" : ""}`} viewBox="0 0 16 16" aria-hidden="true">
+                  <path d="M4 6l4 4 4-4" />
+                </svg>
+                Recent
+              </button>
+              {!recentCollapsed &&
+                recentShown.map((s) => {
+                  const project = byId.get(s.project_id)!;
+                  const label = attentionLabel(s);
+                  return (
+                    <div
+                      key={s.root_run_id}
+                      className="session-item recent"
+                      onClick={() => onOpenSession(s)}
+                      title={`${project.name}: ${label}`}
+                    >
+                      <svg className="session-state recent-icon" viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z" />
+                      </svg>
+                      <span className="session-text">
+                        <span className="name">{label}</span>
+                        <span className="session-meta">
+                          <span className="dot" style={{ background: project.color, width: 6, height: 6 }} />
+                          <span className="session-project">{project.name}</span>
+                          <span className="session-detail">{timeAgo(s.last_active_at)}</span>
+                        </span>
+                      </span>
+                    </div>
+                  );
+                })}
+            </>
+          )}
         </div>
       )}
       <div className="sidebar-section">

@@ -223,12 +223,13 @@ def test_listing_and_reading(client, scratch, target):
 
     (item,) = _call(tools["list_sessions"])
     assert (item["session"], item["task"], item["messages"]) == (first, "SCR-1", 2)
-    text = _call(tools["read_session"], session=first)
+    read = {t.name: t.handler for t in mercury_tools.build_session_tools(scratch["id"])}["read_session"]
+    text = _call(read, session=first)
     for part in ("Sketch a map app", "Here's a sketch.", "In blue", "Add tiles", "- map.py"):
         assert part in text
     assert "subagent chatter" not in text and "other.py" not in text
     elsewhere = _add_run(target["id"])
-    assert "isn't in Scratch" in _call(tools["read_session"], session=elsewhere)
+    assert "isn't one of this project's sessions" in _call(read, session=elsewhere)
 
     (project,) = _call(tools["list_projects"])  # not Scratch itself
     assert (project["key"], project["tasks"]) == ("TRL", 1)

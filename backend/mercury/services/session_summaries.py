@@ -1,13 +1,21 @@
-"""Plain-language summaries of agent sessions, shown on the task they worked on.
+"""Short summaries of agent sessions: a status line for the user, and an index entry for later agents.
 
-An agent's own wrap-up is written for someone reviewing the work: file names, tests, details. The task
-card needs one or two sentences a person can take in at a glance, so a single tool-less Claude call
-rewrites the session's wrap-ups into that. The summary is stored on the session's newest run
-(AgentRun.summary) and covers the whole session up to it; RunManager.summarize_session writes it.
+An agent's own wrap-up is written for someone reviewing the work: file names, tests, details. A single
+tool-less Claude call rewrites the session's wrap-ups into two things:
+
+- the card line (AgentRun.summary): one or two sentences a person takes in at a glance, shown on the task;
+- the agent entry (AgentRun.agent_summary): Did / Decided / Didn't work / Left lines that later agents find
+  with the search_sessions tool (services/session_index.py), so they learn what was done or tried before
+  without reading the transcript.
+
+Both are stored on the session's newest run and cover the whole session up to it;
+RunManager.summarize_session writes them. Sessions from before agent entries existed get theirs when the user
+asks for it per project (missing_runs, RunManager.backfill_summaries), since each one costs a call.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any, Callable
 
 from claude_agent_sdk import AssistantMessage, ClaudeAgentOptions, ResultMessage, TextBlock
@@ -20,34 +28,100 @@ MAX_PROMPT_CHARS = 2_000  # per message from the person
 MAX_RESULT_CHARS = 8_000  # per wrap-up
 MAX_INPUT_CHARS = 40_000
 MAX_SUMMARY_CHARS = 400
+MAX_AGENT_SUMMARY_CHARS = 1_000  # it's asked for 400; on big sessions Haiku writes up to about 800
+AGENT_LABELS = ("Did", "Decided", "Didn't work", "Left")
 
-SYSTEM_PROMPT = """You write the short status line shown on a task card for a session in which a Claude \
-coding agent worked on the task. The reader owns the task and is glancing at the card to see where things \
-stand. Reply with only the summary: plain text, no Markdown, no preamble, one or two short sentences, at \
-most 180 characters.
+# Tuned on real sessions (2026-12-22, MER-53); see the Mercury doc on session summaries.
+SYSTEM_PROMPT = """You write two things about a finished session in which a Claude agent worked in one of the \
+user's projects: the status line shown to the user on the session's card, and an index entry that later agents \
+search to find out whether something was done or tried before, without reading the session. Reply with only these \
+lines, plain text, no Markdown, no preamble:
 
-- Lead with the outcome in plain words: what now works, what was fixed, found or decided. Write in the past \
-tense without a subject ("Added...", "Found..."). Never write "the agent", "Claude" or "I".
-- If something is left for the reader (a decision, a manual step, a restart, uncommitted work, a failing \
-check), end with it in a few words. Otherwise don't mention next steps.
-- Say it the way you'd tell a colleague, not a changelog: no file or function names, no test counts or \
-"tests pass", no task ids, unless the outcome is only about them.
-- Use only what the input says. Don't invent results or praise the work.
+Card: one or two short sentences, at most 180 characters.
+Did: what the session was about and what it changed or found, in one sentence.
+Decided: choices made and why, especially what the user asked for or pushed back on.
+Didn't work: approaches that were actually tried in the session and then dropped or rejected, and why.
+Left: what's unfinished, unverified or waiting on the user.
 
-Examples of the style:
-Split the game data from the memory offsets and cleaned up stale comments. Still needs committing.
-Session usage now shows as a ring in the top bar. Restart Mercury to see it.
-Found the crash comes from an expired login, not the sync code. Nothing changed yet."""
+The Card line is for the reader glancing at the card to see where things stand:
+- Lead with the outcome in plain words: what now works, what was fixed, found or decided. If something is left \
+for the reader (a decision, a manual step, a restart, uncommitted work, a failing check), end with it in a few words.
+- Say it the way you'd tell a colleague, not a changelog: no file or function names, no test counts or "tests \
+pass", no task ids, unless the outcome is only about them.
+
+The other lines are for agents, at most 400 characters together:
+- Leave out the whole Decided, Didn't work or Left line when the input gives nothing for it; never write "None" \
+or "Nothing". Most sessions have no Didn't work line: don't count questions that were only answered, or things \
+that simply don't exist yet.
+- Name the specific things a search would match: features, screens, files, functions, settings, error messages, \
+task ids. One sentence per line, the two or three points that matter most; no test counts, no list of every file \
+touched.
+
+Everywhere: past tense without a subject ("Added...", "Found..."). Never write "the agent", "Claude" or "I". Use \
+only what the input says. Don't invent results or praise the work.
+
+Example:
+Card: Session usage now shows as a ring in the top bar. Restart Mercury to see it.
+Did: Added a 5-hour session usage ring to the top bar (UsageGauge.tsx), fed by GET /api/usage/claude-code.
+Decided: Polls every 60 s instead of per run, since the usage endpoint is rate limited.
+Didn't work: Reading usage from the CLI's /usage output; it isn't machine-readable.
+Left: Restart Mercury to load it; not committed."""
+
+# A labelled line, maybe bulleted or in Markdown bold, "didn't" maybe without or with a curly apostrophe.
+_LINE = re.compile(r"^[\s*-]*(card|did|decided|didn['’]?t work|left)\s*\**\s*:\s*\**\s*(.*)$", re.IGNORECASE)
+# What Haiku writes on a line it was told to leave out ("None.", "Nothing recorded as dropped.").
+_EMPTY = re.compile(r"^(none|nothing|n/?a)(\s+(recorded|noted|mentioned|reported|recorded as dropped))?\W*$", re.IGNORECASE)
 
 
 def can_summarize(run: AgentRun) -> bool:
-    """Only finished work sessions on a task, with a wrap-up to go on, get a summary."""
-    return (
-        run.purpose == RunPurpose.work
-        and run.task_id is not None
-        and run.status == RunStatus.succeeded
-        and bool((run.result or "").strip())
-    )
+    """Finished work sessions, with or without a task, that have a wrap-up to go on. Organizer runs don't."""
+    return run.purpose == RunPurpose.work and run.status == RunStatus.succeeded and bool((run.result or "").strip())
+
+
+def missing_runs(session: Session, project_id: int) -> list[int]:
+    """Runs to summarize so every conversation in the project has an agent entry, newest first.
+
+    For each conversation, its newest run that can_summarize, when that has no agent entry (agent_summary is
+    None; "" means one was written and came back empty). Earlier runs' summaries are covered by it.
+    """
+    from . import session_index  # it imports the doc store, which this module doesn't otherwise need
+
+    found = []
+    for conversation in session_index.conversations(session, project_id):
+        last = next((r for r in reversed(conversation.runs) if can_summarize(r)), None)
+        if last is not None and last.agent_summary is None:
+            found.append(last.id)
+    return found  # conversations() is newest activity first
+
+
+def _label(found: str) -> str:
+    plain = found.lower().replace("'", "").replace("’", "")
+    return next((n for n in AGENT_LABELS if n.lower().replace("'", "") == plain), "Card")
+
+
+def parse(reply: str) -> tuple[str, str]:
+    """(card line, agent entry) from the reply. A reply without the labels is taken as just the card line."""
+    parts: list[list[str]] = []  # [label, text]; unlabelled lines before any label belong to the card
+    for raw in reply.splitlines():
+        if not raw.strip():
+            continue
+        m = _LINE.match(raw)
+        if m:
+            parts.append([_label(m.group(1)), m.group(2)])
+        elif parts:
+            parts[-1][1] += " " + raw  # a line that wrapped
+        else:
+            parts.append(["Card", raw])
+    card = " ".join(" ".join(text for label, text in parts if label == "Card").split()).strip("\"' ")
+    lines = []
+    for label, text in parts:
+        text = " ".join(text.split())
+        if label != "Card" and text and not _EMPTY.match(text):
+            lines.append(f"{label}: {text}")
+    agent = "\n".join(lines)
+    if len(agent) > MAX_AGENT_SUMMARY_CHARS:
+        agent = agent[: MAX_AGENT_SUMMARY_CHARS - 1].rstrip() + "…"
+    return card[:MAX_SUMMARY_CHARS], agent
 
 
 def session_runs(session: Session, run: AgentRun) -> list[AgentRun]:
@@ -87,10 +161,11 @@ def build_prompt(task: Task | None, runs: list[AgentRun]) -> str:
     text = "\n\n---\n\n".join(parts)
     if len(text) > MAX_INPUT_CHARS:
         text = "[earlier messages cut]\n" + text[-MAX_INPUT_CHARS:]  # the latest outcome matters most
-    return text + "\n\nWrite the status line for where this task stands after the session."
+    return text + "\n\nWrite the lines for this session."
 
 
-async def generate(prompt: str, client_factory: Callable[[ClaudeAgentOptions], Any]) -> str:
+async def generate(prompt: str, client_factory: Callable[[ClaudeAgentOptions], Any]) -> tuple[str, str]:
+    """(card line, agent entry); the entry is "" when the reply had no agent lines."""
     options = ClaudeAgentOptions(
         model=config.SESSION_SUMMARY_MODEL,
         system_prompt=SYSTEM_PROMPT,
@@ -110,7 +185,7 @@ async def generate(prompt: str, client_factory: Callable[[ClaudeAgentOptions], A
                 if message.is_error:
                     raise RuntimeError(message.result or f"Claude couldn't write a summary ({message.subtype}).")
                 result = message.result
-    summary = " ".join((result or "\n".join(texts)).split()).strip("\"' ")
-    if not summary:
+    card, agent = parse(result or "\n".join(texts))
+    if not card:
         raise RuntimeError("Claude returned an empty summary.")
-    return summary[:MAX_SUMMARY_CHARS]
+    return card, agent

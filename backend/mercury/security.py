@@ -20,11 +20,12 @@ LOCAL_HOSTS = {"localhost", "127.0.0.1", "[::1]", "testserver"}
 
 
 def allowed_origins(port: int) -> set[str]:
+    ui_port = os.environ.get("MERCURY_UI_PORT", "5173")  # the Vite dev server (scripts/dev.cjs)
     origins = {
         f"http://127.0.0.1:{port}",
         f"http://localhost:{port}",
-        "http://127.0.0.1:5173",  # Vite dev server
-        "http://localhost:5173",
+        f"http://127.0.0.1:{ui_port}",
+        f"http://localhost:{ui_port}",
     }
     extra = os.environ.get("MERCURY_ALLOWED_ORIGINS", "")
     origins.update(o.strip() for o in extra.split(",") if o.strip())

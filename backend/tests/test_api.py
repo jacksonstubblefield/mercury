@@ -215,6 +215,34 @@ def test_git_summary_and_github_detection(client, tmp_path):
     assert any(f["path"] == "b.txt" for f in info["changed_files"])
 
 
+def test_git_summary_for_a_folder_that_isnt_a_repo(client, tmp_path, monkeypatch):
+    # A new coding project often has no git (or GitHub) yet: that's a state to show, not an error (MER-41).
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))  # don't find a repo above tmp_path
+    folder = tmp_path / "plain"
+    folder.mkdir()
+    p = _project(client, repo_path=str(folder))
+    assert p["github_repo"] is None
+
+    r = client.get(f"/api/projects/{p['id']}/git")
+    assert r.status_code == 200
+    assert r.json() == {"is_repo": False}
+
+    r = client.get(f"/api/projects/{p['id']}/github/issues")
+    assert r.status_code == 400 and "isn't linked" in r.json()["detail"]
+
+
+def test_git_and_gh_errors_read_like_advice():
+    from mercury.services import github, gitinfo
+
+    assert gitinfo.friendly_error("fatal: not a git repository (or any of the parent directories): .git", "C:/x") == (
+        "Not a git repository: C:/x"
+    )
+    assert "safe.directory" in gitinfo.friendly_error("fatal: detected dubious ownership in repository at 'C:/x'", "C:/x")
+    assert "gh auth login" in github.friendly_error("To get started with GitHub CLI, please run:  gh auth login", "o/r")
+    msg = github.friendly_error("GraphQL: Could not resolve to a Repository with the name 'o/r'. (repository)", "o/r")
+    assert msg.startswith("GitHub can't find o/r.")
+
+
 def test_cross_origin_requests_rejected(client):
     r = client.post("/api/projects", json={"name": "x"}, headers={"Origin": "https://evil.example"})
     assert r.status_code == 403

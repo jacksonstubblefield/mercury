@@ -1,10 +1,12 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { api } from "../api";
 import { timeAgo, useLoader, usePolling } from "../hooks";
-import type { AgentEvent, Project, ScmRepoStatus } from "../types";
+import type { AgentEvent, Project, ScmRepoStatus, WorktreeStatus } from "../types";
+import { ChangeSummaryBox, diffText, SummarizeButton, useChangeSummary } from "./ChangeSummary";
 import { type DiffLine, DiffStat, DiffTable, diffStats, lineDiff, parseDiff } from "./Diff";
 import { Markdown } from "./Markdown";
 import { OpenInVSCode } from "./OpenInVSCode";
+import { WorktreeFinish } from "./WorktreeFinish";
 
 // ------------------------------------------------------------------------- edits from agent events
 
@@ -173,6 +175,16 @@ interface ChangedFile {
 
 type ViewMode = "commit" | "session" | "file";
 
+/** A session that works in its own worktree (MER-84): the panel shows its branch and how to finish it (MER-85). */
+export interface WorktreeSession {
+  /** Any run of the session (the API finds the branch from it). */
+  runId: number;
+  /** Where the session runs: the project's folder inside the worktree. */
+  folder: string;
+  prTitle: string;
+  onAskClaude: (prompt: string) => void;
+}
+
 export function ChangesPanel({
   project,
   edits,
@@ -180,6 +192,7 @@ export function ChangesPanel({
   selected,
   onSelect,
   onClose,
+  worktree,
 }: {
   project: Project;
   edits: FileEdit[];
@@ -187,8 +200,10 @@ export function ChangesPanel({
   selected: string | null;
   onSelect: (path: string) => void;
   onClose: () => void;
+  worktree?: WorktreeSession;
 }) {
-  const repoPath = project.repo_path;
+  const repoPath = worktree ? worktree.folder : project.repo_path;
+  const wtRunId = worktree?.runId ?? null;
 
   // Which edited files still exist. Edits only show what the file tools did, so a file Claude
   // created and then removed with a shell command would otherwise still look new.
@@ -227,27 +242,41 @@ export function ChangesPanel({
   }, [edits, repoPath, gone]);
 
   // Uncommitted changes the file tools didn't make (shell commands, other editors, earlier work).
-  const status = useLoader(() => (repoPath ? api.scmStatus(project.id).catch(() => null) : Promise.resolve(null)), [project.id, repoPath]);
+  // In a worktree session, the branch's changes since it left its base instead (MER-85).
+  const status = useLoader(
+    () => (repoPath && wtRunId === null ? api.scmStatus(project.id).catch(() => null) : Promise.resolve(null)),
+    [project.id, repoPath, wtRunId],
+  );
+  const wt = useLoader(() => (wtRunId !== null ? api.worktreeStatus(wtRunId) : Promise.resolve(null)), [wtRunId]);
+  const wtStatus: WorktreeStatus | null = wt.data ?? null;
   const { reload: reloadStatus } = status;
-  const refresh = useCallback(() => Promise.all([reloadStatus(), reloadExisting()]), [reloadStatus, reloadExisting]);
+  const { reload: reloadWorktree } = wt;
+  const refresh = useCallback(
+    () => Promise.all([reloadStatus(), reloadWorktree(), reloadExisting()]),
+    [reloadStatus, reloadWorktree, reloadExisting],
+  );
   usePolling(refresh, 4000, active);
   useEffect(() => {
     void refresh();
   }, [refresh, edits.length, active]);
   const repo: ScmRepoStatus | null = status.data && status.data.is_repo ? status.data : null;
   const others = useMemo(() => {
-    if (!repo) return [];
+    const root = wtStatus ? wtStatus.path : repo?.root;
+    if (!root) return [];
+    const changed = wtStatus ? wtStatus.files : repo ? [...repo.conflicted, ...repo.staged, ...repo.unstaged, ...repo.untracked] : [];
     const mine = new Set(files.map((f) => f.key));
     const seen = new Set<string>();
     const out: { path: string; abs: string; status: string }[] = [];
-    for (const f of [...repo.conflicted, ...repo.staged, ...repo.unstaged, ...repo.untracked]) {
-      const abs = `${norm(repo.root)}/${f.path}`;
+    for (const f of changed) {
+      const abs = `${norm(root)}/${f.path}`;
       if (mine.has(pathKey(abs)) || seen.has(f.path)) continue;
       seen.add(f.path);
       out.push({ path: f.path, abs, status: f.status });
     }
     return out.sort((a, b) => a.path.localeCompare(b.path));
-  }, [repo, files]);
+  }, [repo, wtStatus, files]);
+  const viewerKey = worktree ? wt.data : status.data;
+  const branchView = worktree && wtStatus ? { runId: worktree.runId, base: wtStatus.base, folder: worktree.folder } : undefined;
 
   const selFile = selected ? files.find((f) => f.key === pathKey(selected)) : undefined;
   const selOther = !selFile && selected ? others.find((o) => pathKey(o.abs) === pathKey(selected)) : undefined;
@@ -262,6 +291,18 @@ export function ChangesPanel({
           ✕
         </button>
       </div>
+      {worktree && wtStatus && (
+        <WorktreeFinish
+          runId={worktree.runId}
+          status={wtStatus}
+          onStatus={wt.setData}
+          onRefresh={() => void refresh()}
+          active={active}
+          prTitle={worktree.prTitle}
+          onAskClaude={worktree.onAskClaude}
+        />
+      )}
+      {worktree && wt.error && <p className="error-text scm-hint">{wt.error}</p>}
       <div className="changes-list">
         {files.length === 0 && <p className="faint scm-hint">Claude hasn't edited any files in this session yet.</p>}
         <ul className="scm-files">
@@ -307,8 +348,15 @@ export function ChangesPanel({
         </ul>
         {others.length > 0 && (
           <>
-            <div className="changes-subhead" title="Not changed through Claude's file tools in this session: shell commands, other editors, or earlier work.">
-              Other uncommitted changes <span className="badge">{others.length}</span>
+            <div
+              className="changes-subhead"
+              title={
+                wtStatus
+                  ? `Changed on this branch since it left ${wtStatus.base}, but not through Claude's file tools in this session: shell commands, merges or earlier work.`
+                  : "Not changed through Claude's file tools in this session: shell commands, other editors, or earlier work."
+              }
+            >
+              {wtStatus ? "Other changes on this branch" : "Other uncommitted changes"} <span className="badge">{others.length}</span>
             </div>
             <ul className="scm-files">
               {others.map((o) => {
@@ -338,13 +386,24 @@ export function ChangesPanel({
           shown={selFile.shown}
           inRepo={selFile.inRepo}
           // e.g. Scratch's folder: "Since last commit" and "File" both need a git repository
-          noGit={status.data?.is_repo === false}
+          noGit={!worktree && status.data?.is_repo === false}
           deleted={selFile.deleted}
           edits={selFile.edits}
-          refreshKey={status.data}
+          refreshKey={viewerKey}
+          branch={branchView}
         />
       ) : selOther ? (
-        <FileViewer key={selOther.abs} project={project} path={selOther.abs} shown={selOther.path} inRepo edits={[]} refreshKey={status.data} />
+        <FileViewer
+          key={selOther.abs}
+          project={project}
+          path={selOther.abs}
+          shown={selOther.path}
+          inRepo
+          deleted={selOther.status === "D"}
+          edits={[]}
+          refreshKey={viewerKey}
+          branch={branchView}
+        />
       ) : (
         <div className="changes-viewer empty faint">Select a file to see what changed.</div>
       )}
@@ -363,6 +422,7 @@ function FileViewer({
   deleted = false,
   edits,
   refreshKey,
+  branch,
 }: {
   project: Project;
   path: string;
@@ -375,10 +435,15 @@ function FileViewer({
   deleted?: boolean;
   edits: FileEdit[];
   refreshKey: unknown;
+  /** A worktree session: "since" means since the branch left its base, and files come from the worktree. */
+  branch?: { runId: number; base: string; folder: string };
 }) {
   const fromGit = inRepo && !noGit;
+  const since = branch
+    ? { label: `Since ${branch.base}`, title: `Everything this branch changed since it left ${branch.base}, committed or not` }
+    : { label: "Since last commit", title: "Everything that differs from the last commit, whoever changed it" };
   const modes: { id: ViewMode; label: string; title: string }[] = [
-    ...(fromGit ? [{ id: "commit" as const, label: "Since last commit", title: "Everything that differs from the last commit, whoever changed it" }] : []),
+    ...(fromGit ? [{ id: "commit" as const, ...since }] : []),
     ...(edits.length ? [{ id: "session" as const, label: `Claude's edits (${edits.length})`, title: "Each edit Claude made to this file in this session, in order" }] : []),
     ...(fromGit && !deleted ? [{ id: "file" as const, label: "File", title: "The file as it is now" }] : []),
   ];
@@ -387,12 +452,38 @@ function FileViewer({
   const mode = modes.some((m) => m.id === picked) ? picked : (modes[0]?.id ?? "session");
   const [raw, setRaw] = useState(false);
 
+  // What "Summarize" explains: the diff on screen.
+  const [commitDiff, setCommitDiff] = useState<{ diff: string; tracked: boolean } | null>(null);
+  const editsDiff = useMemo(
+    () =>
+      edits
+        .map((e, i) => {
+          const what = e.tool === "Write" ? (e.created ? "Created the file" : "Rewrote the whole file") : `${e.tool}${e.note ? ` (${e.note})` : ""}`;
+          return `@@ ${what}, edit ${i + 1} of ${edits.length} @@\n${diffText(e.lines)}`;
+        })
+        .join("\n"),
+    [edits],
+  );
+  const summary = useChangeSummary(
+    project.id,
+    shown,
+    mode === "commit" ? (commitDiff?.diff ?? null) : mode === "session" ? editsDiff : null,
+    mode === "commit"
+      ? commitDiff?.tracked === false
+        ? "a new file, not yet committed"
+        : branch
+          ? `everything this branch changed in the file since it left ${branch.base}, committed or not`
+          : "everything that differs from the last commit, staged or not"
+      : "Claude's edits to this file in this session, in order. Each edit shows only the text it replaced, not the whole file.",
+  );
+
   return (
     <div className="changes-viewer">
       <div className="changes-viewer-head">
         <code title={path}>{shown}</code>
         <span className="spacer" />
-        {!deleted && <OpenInVSCode path={path} folder={project.repo_path} />}
+        {mode !== "file" && <SummarizeButton s={summary} />}
+        {!deleted && <OpenInVSCode path={path} folder={branch ? branch.folder : project.repo_path} />}
         {mode === "file" && isMarkdown(path) && (
           <button className="btn small ghost" onClick={() => setRaw(!raw)}>
             {raw ? "Rendered" : "Source"}
@@ -409,6 +500,7 @@ function FileViewer({
         </div>
       )}
       <div className="changes-viewer-body">
+        {mode !== "file" && <ChangeSummaryBox s={summary} />}
         {deleted && mode === "session" && (
           <p className="faint scm-hint">This file has since been deleted. These are Claude's edits from before that.</p>
         )}
@@ -418,9 +510,11 @@ function FileViewer({
             edits can be shown.
           </p>
         )}
-        {mode === "commit" && <SinceCommit projectId={project.id} path={path} refreshKey={refreshKey} />}
+        {mode === "commit" && (
+          <SinceCommit projectId={project.id} runId={branch?.runId} base={branch?.base} path={path} refreshKey={refreshKey} onDiff={setCommitDiff} />
+        )}
         {mode === "session" && <SessionEdits edits={edits} />}
-        {mode === "file" && <FileContents projectId={project.id} path={path} raw={raw} refreshKey={refreshKey} />}
+        {mode === "file" && <FileContents projectId={project.id} runId={branch?.runId} path={path} raw={raw} refreshKey={refreshKey} />}
       </div>
     </div>
   );
@@ -436,13 +530,45 @@ function useFreshLoader<T>(load: () => Promise<T>, deps: unknown[], refreshKey: 
   return res;
 }
 
-function SinceCommit({ projectId, path, refreshKey }: { projectId: number; path: string; refreshKey: unknown }) {
-  const res = useFreshLoader(() => api.scmFileChanges(projectId, path), [projectId, path], refreshKey);
+function SinceCommit({
+  projectId,
+  runId,
+  base,
+  path,
+  refreshKey,
+  onDiff,
+}: {
+  projectId: number;
+  /** A worktree session's run: diff against where its branch left `base`. */
+  runId?: number;
+  base?: string;
+  path: string;
+  refreshKey: unknown;
+  /** Reports the diff shown (null while loading or once this view closes), for the change summary. */
+  onDiff: (d: { diff: string; tracked: boolean } | null) => void;
+}) {
+  const res = useFreshLoader(
+    () => (runId !== undefined ? api.worktreeFileChanges(runId, path) : api.scmFileChanges(projectId, path)),
+    [projectId, runId, path],
+    refreshKey,
+  );
+  const { diff, tracked } = res.data ?? {};
+  useEffect(() => {
+    onDiff(diff !== undefined && tracked !== undefined ? { diff, tracked } : null);
+  }, [diff, tracked, onDiff]);
+  useEffect(() => () => onDiff(null), [onDiff]);
   const lines = useMemo(() => (res.data ? parseDiff(res.data.diff) : []), [res.data]);
   if (res.error) return <p className="error-text scm-hint">{res.error}</p>;
   if (!res.data) return <p className="faint scm-hint">Loading…</p>;
   if (!res.data.exists && !res.data.tracked) return <p className="faint scm-hint">This file no longer exists.</p>;
-  if (lines.length === 0) return <p className="faint scm-hint">No changes since the last commit. Anything Claude changed here has been committed or undone.</p>;
+  if (lines.length === 0)
+    return (
+      <p className="faint scm-hint">
+        {base
+          ? `No changes since the branch left ${base}. Anything Claude changed here has been undone, or is in ${base} already.`
+          : "No changes since the last commit. Anything Claude changed here has been committed or undone."}
+      </p>
+    );
   return (
     <>
       {!res.data.tracked && <p className="faint scm-hint">New file, not yet committed.</p>}
@@ -468,8 +594,24 @@ function SessionEdits({ edits }: { edits: FileEdit[] }) {
   );
 }
 
-function FileContents({ projectId, path, raw, refreshKey }: { projectId: number; path: string; raw: boolean; refreshKey: unknown }) {
-  const res = useFreshLoader(() => api.scmFile(projectId, path), [projectId, path], refreshKey);
+function FileContents({
+  projectId,
+  runId,
+  path,
+  raw,
+  refreshKey,
+}: {
+  projectId: number;
+  runId?: number;
+  path: string;
+  raw: boolean;
+  refreshKey: unknown;
+}) {
+  const res = useFreshLoader(
+    () => (runId !== undefined ? api.worktreeFile(runId, path) : api.scmFile(projectId, path)),
+    [projectId, runId, path],
+    refreshKey,
+  );
   if (res.error) return <p className="error-text scm-hint">{res.error}</p>;
   if (!res.data) return <p className="faint scm-hint">Loading…</p>;
   if (res.data.binary) return <p className="faint scm-hint">Binary file: not shown.</p>;

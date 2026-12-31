@@ -30,9 +30,10 @@ from ..models import (
     RunStatus,
     SessionAttention,
     SkillInfo,
+    SummaryBackfill,
     Task,
 )
-from ..services import attachments, move_out, organizer, personal, preferences, scratch
+from ..services import attachments, move_out, organizer, personal, preferences, scratch, workspaces
 from ..services.agent_memory import FILE_TOOLS
 from .deps import RunsDep, SessionDep, get_project_or_404
 
@@ -106,6 +107,10 @@ async def create_run(project_id: int, body: AgentRunCreate, session: SessionDep,
             raise HTTPException(400, "Task does not belong to this project.")
     if not body.prompt.strip() and not body.images:
         raise HTTPException(400, "Prompt is empty.")
+    try:
+        workspace = workspaces.resolve(project, body.workspace)
+    except workspaces.WorkspaceError as e:
+        raise HTTPException(400, str(e)) from e
     images = _save_images(body.images)
     if task is not None and task.images:
         # The task's pictures go first, as the run's own copies, so editing the task later
@@ -120,6 +125,7 @@ async def create_run(project_id: int, body: AgentRunCreate, session: SessionDep,
             "images": images,
             "permission_mode": mode,
             "model": _resolve_model(body.model, project, prefs),
+            "workspace": workspace,
         },
     )
     session.add(run)
@@ -204,6 +210,35 @@ def _excerpt(text: str | None, limit: int = 500) -> str | None:
     return text[:limit] if text else None
 
 
+def _root_of(session: Session, run: AgentRun) -> AgentRun:
+    """The first run of the session `run` belongs to (follow-ups point back at the run they continue)."""
+    root = run
+    for _ in range(1000):  # follow-up chains are short; the bound only guards against a cycle
+        parent = session.get(AgentRun, root.parent_run_id) if root.parent_run_id is not None else None
+        if parent is None:
+            break
+        root = parent
+    return root
+
+
+def _session_item(session: Session, runs, run: AgentRun, root: AgentRun) -> SessionAttention:
+    """A session for the sidebar: named by its first run's prompt, in the state of its newest run `run`."""
+    finished = run.status in _FINISHED_TO_REVIEW
+    return SessionAttention(
+        project_id=run.project_id,
+        root_run_id=root.id,
+        run_id=run.id,
+        status=run.status,
+        title=root.prompt.strip()[:300],
+        image_count=len(root.images or []),
+        pending_tool=runs.pending_tool(run.id) if run.status == RunStatus.waiting_approval else None,
+        result=_excerpt(run.result) if finished else None,
+        error=_excerpt(run.error) if finished else None,
+        finished_at=run.finished_at,
+        last_active_at=run.finished_at or run.started_at or run.created_at,
+    )
+
+
 @router.get("/sessions/attention", response_model=list[SessionAttention])
 def sessions_needing_attention(session: SessionDep, runs: RunsDep):
     """Sessions across all projects (organizer runs included) that are running, waiting on the user, or
@@ -224,34 +259,32 @@ def sessions_needing_attention(session: SessionDep, runs: RunsDep):
     followed_up = set(
         session.exec(select(AgentRun.parent_run_id).where(AgentRun.parent_run_id.in_([r.id for r in candidates]))).all()
     )
-    out: list[SessionAttention] = []
-    for run in candidates:
-        if run.id in followed_up:
-            continue
-        root = run
-        for _ in range(1000):  # follow-up chains are short; the bound only guards against a cycle
-            parent = session.get(AgentRun, root.parent_run_id) if root.parent_run_id is not None else None
-            if parent is None:
-                break
-            root = parent
-        finished = run.status in _FINISHED_TO_REVIEW
-        out.append(
-            SessionAttention(
-                project_id=run.project_id,
-                root_run_id=root.id,
-                run_id=run.id,
-                status=run.status,
-                title=root.prompt.strip()[:300],
-                image_count=len(root.images or []),
-                pending_tool=runs.pending_tool(run.id) if run.status == RunStatus.waiting_approval else None,
-                result=_excerpt(run.result) if finished else None,
-                error=_excerpt(run.error) if finished else None,
-                finished_at=run.finished_at,
-            )
-        )
+    out = [_session_item(session, runs, run, _root_of(session, run)) for run in candidates if run.id not in followed_up]
     rank = {RunStatus.waiting_approval: 0, RunStatus.succeeded: 1, RunStatus.failed: 1, RunStatus.limit_hit: 1}
     out.sort(key=lambda a: (rank.get(a.status, 2), -a.run_id))
     return out
+
+
+# How far back /sessions/recent looks, in runs. Plenty for a handful of sessions, even with long follow-up chains.
+_RECENT_RUNS_SCANNED = 400
+
+
+@router.get("/sessions/recent", response_model=list[SessionAttention])
+def recent_sessions(session: SessionDep, runs: RunsDep, limit: int = Query(8, ge=1, le=50)):
+    """The conversations the user had last, across all projects: work sessions (not organizer runs), whatever
+    their state. Running ones come first, then the rest by when their newest run finished. Only a session's newest
+    run counts, so a follow-up moves it up.
+    """
+    recent = session.exec(
+        select(AgentRun).where(AgentRun.purpose == RunPurpose.work).order_by(AgentRun.id.desc()).limit(_RECENT_RUNS_SCANNED)
+    ).all()
+    newest: dict[int, tuple[AgentRun, AgentRun]] = {}  # root id -> (newest run, root)
+    for run in recent:  # newest first, so the first run met of each session is its newest
+        root = _root_of(session, run)
+        newest.setdefault(root.id, (run, root))
+    items = [_session_item(session, runs, run, root) for run, root in newest.values()]
+    items.sort(key=lambda a: (a.status in ACTIVE_RUN_STATUSES, a.last_active_at, a.run_id), reverse=True)
+    return items[:limit]
 
 
 @router.post("/runs/{run_id}/seen", response_model=AgentRun)
@@ -275,7 +308,7 @@ def get_run(run_id: int, session: SessionDep):
 async def summarize_run(run_id: int, session: SessionDep, runs: RunsDep):
     """Write the plain-language summary of the session ending in this run, if it has none yet.
 
-    Finished task sessions get one in the background; this is for older ones and failed attempts."""
+    Finished work sessions get one in the background; this is for older ones and failed attempts."""
     _get_run(session, run_id)
     try:
         await runs.summarize_session(run_id)
@@ -287,6 +320,29 @@ async def summarize_run(run_id: int, session: SessionDep, runs: RunsDep):
         raise HTTPException(502, str(e) or "Couldn't write a summary.") from e
     session.expire_all()
     return _get_run(session, run_id)
+
+
+@router.get("/projects/{project_id}/session-summaries", response_model=SummaryBackfill)
+def summary_backfill(project_id: int, session: SessionDep, runs: RunsDep):
+    """How many of the project's sessions lack a summary for agents, and how a backfill is going."""
+    get_project_or_404(session, project_id)
+    return runs.backfill_status(project_id)
+
+
+@router.post("/projects/{project_id}/session-summaries/backfill", response_model=SummaryBackfill)
+async def start_summary_backfill(project_id: int, session: SessionDep, runs: RunsDep):
+    """Write the missing summaries in the background, one Claude call per session. The user's button only."""
+    get_project_or_404(session, project_id)
+    try:
+        return runs.start_backfill(project_id)
+    except ValueError as e:
+        raise HTTPException(409, str(e)) from e
+
+
+@router.post("/projects/{project_id}/session-summaries/stop", response_model=SummaryBackfill)
+async def stop_summary_backfill(project_id: int, session: SessionDep, runs: RunsDep):
+    get_project_or_404(session, project_id)
+    return runs.stop_backfill(project_id)
 
 
 @router.get("/runs/{run_id}/events")
@@ -360,6 +416,9 @@ async def follow_up(run_id: int, body: AgentFollowUp, session: SessionDep, runs:
         task_id=parent.task_id,
         parent_run_id=parent.id,
         cwd=parent.cwd,
+        workspace=parent.workspace,
+        branch=parent.branch,
+        base_branch=parent.base_branch,
         purpose=parent.purpose,
         prompt=body.prompt,
         images=images,

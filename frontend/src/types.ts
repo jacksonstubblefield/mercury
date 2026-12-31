@@ -5,6 +5,8 @@ export type TaskStatus = "backlog" | "todo" | "in_progress" | "review" | "done";
 export type TaskPriority = "low" | "medium" | "high" | "urgent";
 export type RunStatus = "queued" | "running" | "waiting_approval" | "succeeded" | "failed" | "limit_hit" | "cancelled";
 export type PermissionMode = "plan" | "default" | "acceptEdits" | "bypassPermissions";
+/** Where a work session runs: the project's own folder (shared with other sessions), or its own git worktree. */
+export type RunWorkspace = "shared" | "worktree";
 
 export interface Project {
   id: number;
@@ -22,6 +24,10 @@ export interface Project {
   default_permission_mode: PermissionMode | null;
   /** Preselected model for new agent sessions. null: the app-wide default (Preferences). */
   default_model: AgentModel | null;
+  /** Where new sessions run unless Set up run picks otherwise. Ignored where worktrees can't be used (api.worktreeSupport). */
+  default_workspace: RunWorkspace;
+  /** Run in every new worktree before its session starts, e.g. `npm run setup`. null: none. */
+  worktree_setup: string | null;
   /** The built-in Scratch project, for sessions without a project of their own. It can't be deleted or renamed. */
   scratch: boolean;
   /** Its place in the sidebar, lowest first (ties by name). Change it with api.reorderProjects. */
@@ -210,11 +216,18 @@ export interface AgentRun {
   session_id: string | null;
   /** The folder it runs in when that isn't the project's (a session moved out of Scratch). */
   cwd: string | null;
+  /** Shared folder or its own worktree; follow-ups keep their parent's. */
+  workspace: RunWorkspace;
+  /** A worktree session's branch, and the main checkout's branch it started from; set once its worktree exists. */
+  branch: string | null;
+  base_branch: string | null;
   /** Pasted images sent with the prompt; load them from api.attachmentUrl(name). */
   images: string[];
   result: string | null;
-  /** One or two plain sentences on where the task stands after the session up to this run (task sessions only). */
+  /** One or two plain sentences on where things stand after the session up to this run (finished work sessions). */
   summary: string | null;
+  /** The same session described for agents searching past sessions: Did / Decided / Didn't work / Left lines. */
+  agent_summary: string | null;
   error: string | null;
   cost_usd: number | null; // this run's own cost
   session_cost_usd: number | null; // the Claude session's running total when this run ended
@@ -226,7 +239,20 @@ export interface AgentRun {
   seen: boolean;
 }
 
-/** A session in the sidebar's Sessions list. Mirrors `SessionAttention` in models.py. */
+/** Writing the missing summaries of a project's older sessions. Mirrors `SummaryBackfill` in models.py. */
+export interface SummaryBackfill {
+  /** Conversations whose newest finished run has no summary for agents yet. */
+  missing: number;
+  running: boolean;
+  /** How many the current or last pass set out to write. */
+  total: number;
+  done: number;
+  failed: number;
+  /** Why the last pass stopped early. */
+  error: string | null;
+}
+
+/** A session in the sidebar's Sessions or Recent list. Mirrors `SessionAttention` in models.py. */
 export interface SessionAttention {
   project_id: number;
   /** The session's first run; its prompt names the session. */
@@ -241,6 +267,8 @@ export interface SessionAttention {
   result: string | null;
   error: string | null;
   finished_at: string | null;
+  /** When the newest run finished, else started, else was created. */
+  last_active_at: string | null;
 }
 
 export type EventKind =
@@ -270,7 +298,11 @@ export interface AgentEvent {
 
 export type StreamMessage = AgentEvent | { type: "run"; run: AgentRun };
 
-export interface GitSummary {
+/** GET /git: `is_repo: false` when the folder isn't a git repository yet (a normal state, not an error). */
+export type GitSummary = { is_repo: false } | GitRepoSummary;
+
+export interface GitRepoSummary {
+  is_repo: true;
   branch: string | null;
   remote: string | null;
   github_repo: string | null;
@@ -344,6 +376,100 @@ export type ScmStatus =
     };
 
 export type ScmRepoStatus = Extract<ScmStatus, { is_repo: true }>;
+
+/** A worktree session's branch against the branch it started from (GET /api/runs/{id}/worktree, MER-85). */
+export interface WorktreeStatus {
+  branch: string;
+  /** The branch (or commit, if the main checkout was detached) the session started from. */
+  base: string;
+  base_is_branch: boolean;
+  base_exists: boolean;
+  /** The worktree's folder, while it's still there. */
+  path: string | null;
+  exists: boolean;
+  branch_exists: boolean;
+  /** What the main checkout has checked out now; merging needs it on `base`. */
+  main_branch: string | null;
+  /** Commits on the branch that aren't in `base`, and the other way round. */
+  ahead: number;
+  behind: number;
+  commits: { sha: string; subject: string; date: string }[];
+  /** Everything the branch changed since it left `base`, uncommitted changes included. Repo-relative. */
+  files: ScmFile[];
+  uncommitted: ScmFile[];
+  upstream: string | null;
+  /** Commits not pushed to `upstream` (null when it doesn't track one). */
+  unpushed: number | null;
+  remotes: string[];
+  /** Claude is still working in the session, so the actions wait. */
+  busy: boolean;
+}
+
+/** A session in one of a project's worktrees (GET /api/projects/{id}/worktrees, MER-87). */
+export interface WorktreeSessionRef {
+  /** The session's first run; its prompt names the session. */
+  root_run_id: number;
+  /** Its newest run, whose status this is. */
+  run_id: number;
+  status: RunStatus;
+  /** The task's title, else the first line of the prompt. */
+  title: string;
+  task_ref: string | null;
+  last_active_at: string | null;
+}
+
+/**
+ * Something worktree-shaped a project has: a worktree git knows about, a session's branch with no worktree left,
+ * or a folder in Mercury's worktrees folder that git doesn't know about.
+ */
+export interface WorktreeEntry {
+  kind: "worktree" | "branch" | "folder";
+  path: string | null;
+  branch: string | null;
+  /** The branch its session started from, when a session names one. */
+  base: string | null;
+  exists: boolean;
+  /** Git still lists it, but its folder is gone: Prune forgets it. */
+  missing: boolean;
+  locked: boolean;
+  /** Mercury made it, so it can remove it. The user's own worktrees are only listed. */
+  mercury: boolean;
+  /** Claude is working in one of its sessions. */
+  busy: boolean;
+  /** Files with uncommitted changes; null when there's no folder to look in. */
+  uncommitted: number | null;
+  /** Commits on the branch that `base` doesn't have, which removing it deletes; null when unknown. */
+  ahead: number | null;
+  last_commit_at: string | null;
+  sessions: WorktreeSessionRef[];
+}
+
+export interface ProjectWorktrees {
+  is_repo: boolean;
+  root: string | null;
+  /** Where this project's worktrees go: <data dir>/worktrees/<key>. */
+  folder: string;
+  main_branch: string | null;
+  entries: WorktreeEntry[];
+  /** Entries whose folder is gone. */
+  missing: number;
+}
+
+export interface WorktreeMergeResult {
+  merged: boolean;
+  /** Files that would conflict. Nothing was changed. */
+  conflicts?: string[];
+  output?: string;
+  status: WorktreeStatus;
+}
+
+export interface WorktreePullRequest {
+  number: number;
+  title: string;
+  state: string;
+  url: string;
+  isDraft: boolean;
+}
 
 export type DiffKind = "staged" | "unstaged" | "untracked";
 
@@ -496,4 +622,13 @@ export interface CommandRun {
   total: number;
   /** Older output was dropped before `since`. */
   truncated: boolean;
+}
+
+/** Whether a project's sessions can run in a git worktree (GET /api/projects/{id}/worktree-support). */
+export interface WorktreeSupport {
+  available: boolean;
+  /** Why not, when it isn't available. */
+  reason: string | null;
+  /** Files with uncommitted changes in the main folder, which a new worktree won't have. */
+  uncommitted: number;
 }

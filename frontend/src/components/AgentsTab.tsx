@@ -10,6 +10,7 @@ import type {
   PermissionMode,
   Preferences,
   Project,
+  RunWorkspace,
   SessionOpenScroll,
   StreamMessage,
   Task,
@@ -26,6 +27,8 @@ import { ImageStrip, MessageImages, usePastedImages } from "./PastedImages";
 import { QUESTION_TOOL, QuestionCard } from "./QuestionCard";
 import { ChangesPanel, EditCard, FilesContext, type FileEdit, fileEditsFrom, isEditTool, pathKey } from "./SessionChanges";
 import { TaskModal } from "./TaskModal";
+import { useFocusMode, useFocusShortcut } from "../focusMode";
+import { WORKSPACES, useWorktreeSupport, workspaceInfo } from "../workspaces";
 
 function ModeSelect({
   value,
@@ -475,6 +478,12 @@ function NewSession({
   const defaultModel = projectModel ?? prefs?.default_model ?? null;
   const [model, setModel] = useState<AgentModel>(projectModel ?? BUILT_IN_DEFAULT_MODEL);
   const modelTouched = useRef(false);
+  // Shared folder or worktree: only offered where worktrees work (a coding project in a git repo).
+  const worktreeSupport = useWorktreeSupport(project);
+  const worktreeOk = !!worktreeSupport?.available;
+  const defaultWorkspace = project.default_workspace;
+  const [workspace, setWorkspace] = useState<RunWorkspace>(defaultWorkspace);
+  const workspaceTouched = useRef(false);
   const [budget, setBudget] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -517,6 +526,10 @@ function NewSession({
     if (defaultModel && !modelTouched.current) setModel(defaultModel);
   }, [defaultModel]);
 
+  useEffect(() => {
+    if (!workspaceTouched.current) setWorkspace(defaultWorkspace);
+  }, [defaultWorkspace]);
+
   function pickMode(next: PermissionMode) {
     modeTouched.current = true;
     setMode(next);
@@ -544,6 +557,16 @@ function NewSession({
     }
   }
 
+  /** Where sessions run is only a project setting (there's no app-wide one). */
+  async function makeWorkspaceDefault() {
+    try {
+      await api.updateProject(project.id, { default_workspace: workspace });
+      onProjectChanged();
+    } catch (e) {
+      setError(errorText(e));
+    }
+  }
+
   const canStart = (!!prompt.trim() || pasted.images.length > 0) && !busy && !!project.repo_path;
 
   async function start() {
@@ -556,6 +579,8 @@ function NewSession({
         task_id: taskId,
         permission_mode: mode,
         model,
+        // Hidden choice: let the project's default decide (the backend falls back to the shared folder).
+        workspace: worktreeOk ? workspace : null,
         max_budget_usd: budget ? Number(budget) : null,
         images: pasted.payload,
       });
@@ -578,7 +603,9 @@ function NewSession({
             ? `No project needed. Claude works in the scratch folder, ${project.repo_path}, which all scratch sessions share.`
             : project.kind === "personal"
               ? `A personal project. Claude can plan, research and keep the board and docs up to date, and keeps any files in ${project.repo_path}.`
-              : `Claude works directly in ${project.repo_path ?? "the project's repo"}.`}
+              : worktreeOk && workspace === "worktree"
+                ? `Claude works in its own worktree of ${project.repo_path}, on a new branch.`
+                : `Claude works directly in ${project.repo_path ?? "the project's repo"}.`}
         </p>
         {!project.repo_path && <p className="error-text">Set a local repo folder in project Settings first.</p>}
         <div className="skill-anchor">
@@ -652,6 +679,33 @@ function NewSession({
             </div>
             <ModeSelect value={mode} onChange={pickMode} title={modeInfo(mode)?.hint} />
           </div>
+          {worktreeOk && (
+            <div style={{ flex: 2 }}>
+              <div className="mode-label">
+                <label>Runs in</label>
+                <DefaultLink
+                  isDefault={workspace === defaultWorkspace}
+                  projectHasOwn
+                  what="choice"
+                  onMakeDefault={() => void makeWorkspaceDefault()}
+                />
+              </div>
+              <select
+                value={workspace}
+                onChange={(e) => {
+                  workspaceTouched.current = true;
+                  setWorkspace(e.target.value as RunWorkspace);
+                }}
+                title={workspaceInfo(workspace)?.hint}
+              >
+                {WORKSPACES.map((w) => (
+                  <option key={w.value} value={w.value}>
+                    {w.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
           <div style={{ flex: 1 }}>
             <label>Budget ($)</label>
             <input type="number" min="0" step="0.5" value={budget} onChange={(e) => setBudget(e.target.value)} placeholder="none" />
@@ -660,6 +714,14 @@ function NewSession({
         <p className="faint" style={{ fontSize: 12, margin: "6px 0 12px" }}>
           {modelInfo(model)?.hint} {modeInfo(mode)?.hint}
         </p>
+        {worktreeOk && workspace === "worktree" && !!worktreeSupport?.uncommitted && (
+          <p className="warning-text">
+            The main folder has {worktreeSupport.uncommitted} uncommitted{" "}
+            {worktreeSupport.uncommitted === 1 ? "change" : "changes"}. The worktree starts from the last commit, so{" "}
+            {worktreeSupport.uncommitted === 1 ? "it won't" : "they won't"} go with it. Commit first if the session
+            needs them.
+          </p>
+        )}
         {error && <p className="error-text">{error}</p>}
         <div className="row">
           <AttachButton textarea={promptBox} onChange={setPrompt} />
@@ -752,17 +814,25 @@ function SessionView({
       /* storage unavailable: the panel just won't remember */
     }
   };
+  // ---- focus mode: only this conversation on screen (MER-67). The changes panel stays shut while it's on.
+  const { on: focused, setOn: setFocused, register: registerFocus } = useFocusMode();
+  useEffect(registerFocus, [registerFocus]);
+  useFocusShortcut();
+  const showPanel = panelOpen && !focused;
+
   const folder = latest.cwd ?? project.repo_path;
   const files = useMemo(
     () => ({
       repoPath: folder,
+      // Opening a file asks for the panel, so it leaves focus mode.
       openFile: (path: string) => {
+        setFocused(false);
         setSelectedFile(path);
         setPanelOpen(true);
       },
     }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [folder],
+    [folder, setFocused],
   );
 
   // Refresh the sidebar, board counts, etc. when the session changes state.
@@ -869,6 +939,21 @@ function SessionView({
   const composerHandle = useRef<ComposerHandle | null>(null);
   /** Put a message the agent never read back in the composer, to send again. */
   const restore = useCallback((prompt: string, images: string[]) => composerHandle.current?.restore(prompt, images), []);
+
+  // ---- a worktree session: the changes panel shows its branch and how to finish it (MER-85)
+  const branchRunId = runs.find((r) => r.branch)?.id;
+  const worktree = useMemo(
+    () =>
+      branchRunId !== undefined && latest.branch && latest.cwd
+        ? {
+            runId: branchRunId,
+            folder: latest.cwd,
+            prTitle: task ? `${taskRef(project.key, task)}: ${task.title}` : "",
+            onAskClaude: (prompt: string) => restore(prompt, []),
+          }
+        : undefined,
+    [branchRunId, latest.branch, latest.cwd, task, project.key, restore],
+  );
   const followLatest = useCallback(() => {
     follow.current = { mode: "bottom" };
     applyFollow(); // a queued message may already be in the transcript
@@ -894,7 +979,7 @@ function SessionView({
 
   return (
     <FilesContext.Provider value={files}>
-    <div className={`session-layout ${panelOpen ? "with-changes" : ""}`}>
+    <div className={`session-layout ${showPanel ? "with-changes" : ""}`}>
     <div className="run-view">
       {/* When there isn't room for both, the details and buttons drop to a second line. */}
       <div className="run-head">
@@ -909,6 +994,21 @@ function SessionView({
             <span>
               {taskRef(project.key, task)}
               {task.status === "done" && " · done"}
+            </span>
+          )}
+          {latest.branch && (
+            <span
+              className="run-head-branch"
+              role="button"
+              tabIndex={0}
+              onClick={() => (setFocused(false), setPanelOpen(true))}
+              onKeyDown={(e) => e.key === "Enter" && (setFocused(false), setPanelOpen(true))}
+              title={`Works in its own worktree, ${latest.cwd}, on this branch${
+                latest.base_branch ? ` (from ${latest.base_branch})` : ""
+              }.
+Click to see its changes and merge, open a PR or discard it.`}
+            >
+              {task ? "· " : ""}⎇ {latest.branch}
             </span>
           )}
           {turns > 0 && <span className="run-head-stat">· {turns} turns</span>}
@@ -928,12 +1028,21 @@ function SessionView({
           {project.scratch && !active && latest.purpose === "work" && (
             <MoveOutButton project={project} what={{ run_id: latest.id }} onStarted={onMoveStarted} />
           )}
+          {!focused && (
+            <button
+              className={`btn small ${panelOpen ? "active" : ""}`}
+              onClick={() => setPanelOpen(!panelOpen)}
+              title={panelOpen ? "Hide the files changed in this session" : "Show the files changed in this session"}
+            >
+              Files changed{fileCount > 0 ? ` · ${fileCount}` : ""}
+            </button>
+          )}
           <button
-            className={`btn small ${panelOpen ? "active" : ""}`}
-            onClick={() => setPanelOpen(!panelOpen)}
-            title={panelOpen ? "Hide the files changed in this session" : "Show the files changed in this session"}
+            className={`btn small ${focused ? "active" : ""}`}
+            onClick={() => setFocused(!focused)}
+            title={focused ? "Show the sidebar, tabs and session list again (Ctrl+Shift+F)" : "Show only this conversation (Ctrl+Shift+F)"}
           >
-            Files changed{fileCount > 0 ? ` · ${fileCount}` : ""}
+            {focused ? "Exit focus" : "Focus"}
           </button>
         </div>
       </div>
@@ -983,7 +1092,7 @@ function SessionView({
         onJumpToLatest={scrollToLatest}
       />
     </div>
-    {panelOpen && (
+    {showPanel && (
       <ChangesPanel
         project={project}
         edits={edits}
@@ -991,6 +1100,7 @@ function SessionView({
         selected={selectedFile}
         onSelect={setSelectedFile}
         onClose={() => setPanelOpen(false)}
+        worktree={worktree}
       />
     )}
     </div>
@@ -1592,7 +1702,12 @@ function EventItem({
       if (p.message === "authentication_failed") return null; // the result's sign-in card covers it
       return <div className="ev-error">{p.message}</div>;
     case "status":
-      return <div className="ev-system">{p.message}</div>;
+      return (
+        <div className={p.warning ? "ev-system ev-warning" : "ev-system"}>
+          {p.message}
+          {p.output && <pre className="ev-status-output">{p.output}</pre>}
+        </div>
+      );
     default:
       return null;
   }

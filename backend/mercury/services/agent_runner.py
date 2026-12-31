@@ -20,6 +20,7 @@ import re
 import time
 import uuid
 import warnings
+from pathlib import Path
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Callable
 
@@ -53,14 +54,18 @@ from ..models import (
     ProjectKind,
     RunPurpose,
     RunStatus,
+    RunWorkspace,
+    SummaryBackfill,
     Task,
     TaskStatus,
     utcnow,
 )
 from . import attachments, browser_tools, claude_usage, move_out, organizer, personal, preferences, refs, scratch, session_summaries
+from . import workspaces
+from .gitinfo import GitError
 from .skills import SkillCatalog
 from .agent_memory import docs_instructions, memory_hooks, scratch_docs_instructions
-from .mercury_tools import MOVE_OUT_TOOLS, ORGANIZER_TASK_TOOLS, SETTINGS_TOOLS, MoveOutRun
+from .mercury_tools import MOVE_OUT_TOOLS, ORGANIZER_TASK_TOOLS, SESSION_TOOLS, SETTINGS_TOOLS, MoveOutRun
 from .mercury_tools import PREAPPROVED_TOOL_NAMES as MERCURY_TOOLS
 from .mercury_tools import SERVER_NAME as MERCURY_SERVER
 from .mercury_tools import build_mercury_server, precheck
@@ -75,6 +80,8 @@ MAX_CLI_LINE_BYTES = 64 * 1024 * 1024
 NEXT_TURN_TIMEOUT = 30.0
 # After writing a session summary fails, how long before another try (so reopening a task doesn't hammer Claude).
 SUMMARY_RETRY_SECONDS = 300.0
+# A summary backfill gives up after this many failures in a row (a usage limit, or Claude unreachable).
+BACKFILL_MAX_FAILURES_IN_A_ROW = 3
 
 # Tools that acceptEdits mode auto-approves; used when switching modes mid-run.
 EDIT_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
@@ -107,6 +114,21 @@ class _QueuedMessage:
     prompt: str
     images: list[str]
     written: bool = False  # handed to the Claude CLI
+
+
+@dataclass
+class _Backfill:
+    """A pass writing the missing summaries of one project's older sessions."""
+
+    total: int
+    done: int = 0
+    failed: int = 0
+    error: str | None = None
+    task: asyncio.Task | None = None
+
+    @property
+    def running(self) -> bool:
+        return self.task is not None and not self.task.done()
 
 
 @dataclass
@@ -281,6 +303,34 @@ def task_family(task: Task | None) -> tuple[Task | None, list[Task]]:
     return parent, list(subtasks)
 
 
+def _worktree_setup_text(project: Project, setup: workspaces.SetupResult | None) -> str:
+    """What a worktree session is told about its dependencies (MER-86)."""
+    command = project.worktree_setup
+    if setup is not None and setup.ok:
+        return (
+            f"Before you started, Mercury ran the project's worktree setup command (`{setup.command}`) in the "
+            "worktree, so its dependencies should be installed."
+        )
+    if setup is not None:
+        how = f"failed with exit code {setup.exit_code}" if setup.exit_code is not None else "didn't finish"
+        tail = setup.tail[-2000:]
+        return (
+            f"Before you started, Mercury ran the project's worktree setup command (`{setup.command}`) in the "
+            f"worktree, but it {how}, so dependencies may be missing. The end of its output:\n```\n{tail}\n```\n"
+            "If you need to build, run or test something, fix the setup (or run the steps that failed) in the "
+            "worktree first."
+        )
+    if command:
+        return (
+            f"When the worktree was made, Mercury ran the project's worktree setup command (`{command}`) in it. "
+            "If dependencies are missing, run it again in the worktree."
+        )
+    return (
+        "Installed dependencies (like node_modules or a .venv) aren't here either. Only install them if you need "
+        "to build, run or test something, using the project's own setup steps, in the worktree."
+    )
+
+
 def build_system_append(
     project: Project,
     task: Task | None,
@@ -288,8 +338,13 @@ def build_system_append(
     subtasks: list[Task] | None = None,
     browser: bool = False,
     cwd: str | None = None,
+    branch: str | None = None,
+    base_branch: str | None = None,
+    setup: workspaces.SetupResult | None = None,
 ) -> str:
-    """`cwd`: the folder the session runs in, when that isn't the project's (it was moved out of Scratch)."""
+    """`cwd`: the folder the session runs in, when that isn't the project's: a session moved out of Scratch, or
+    (with `branch`) its own git worktree. `setup`: how the project's worktree setup command went, on the run that
+    made the worktree."""
     lines = [
         "You are running inside Mercury, the user's project manager and coding workspace.",
         f"Project: {project.name}",
@@ -308,7 +363,24 @@ def build_system_append(
             f"and docs up to date. Your working folder ({project.repo_path}) is where this project's files live, "
             "not a codebase."
         )
-    if cwd and cwd != project.repo_path:
+    if cwd and branch:
+        base = f" from {base_branch}'s last commit" if base_branch else ""
+        lines.append(
+            f"This session runs in its own git worktree of the project, {cwd}, on the branch {branch} (made for this "
+            f"session{base}). Other sessions may be working in the project's main checkout ({project.repo_path}) at "
+            "the same time, so leave it alone: don't edit files there, and don't commit, stash, check out or switch "
+            "branches in it. Do all your work, and any commits, in the worktree, on this branch, and don't switch it "
+            "to another branch. The worktree only has what's committed: uncommitted changes in the main checkout "
+            "and ignored files aren't here. " + _worktree_setup_text(project, setup) + " Tasks and docs are the "
+            "project's own, as usual."
+        )
+        lines.append(
+            "Other sessions, and the user's own copy of the app, may be running this project's dev servers at the "
+            "same time, on their usual ports. Before you start a server, check that its port is free and use another "
+            "one if it isn't (most tools take a port option or environment variable), never stop a server you didn't "
+            "start, and stop the ones you start before you finish."
+        )
+    elif cwd and cwd != project.repo_path:
         lines.append(
             "This conversation started in Mercury's Scratch space and was then moved to this project. Your working "
             f"folder is still {cwd}, because a conversation can only be continued from the folder it started in. "
@@ -376,9 +448,23 @@ def build_system_append(
     if project.id is not None:
         docs = scratch_docs_instructions if project.scratch else docs_instructions
         lines.append("\n" + docs(project.id))
+    lines.append("\n" + past_sessions_instructions())
     if project.scratch:
         lines.append("\n" + move_out.instructions(f"mcp__{MERCURY_SERVER}__"))
     return "\n".join(lines)
+
+
+def past_sessions_instructions() -> str:
+    """How work runs find earlier conversations (services/session_index.py). Nothing from them is given up front."""
+    t = f"mcp__{MERCURY_SERVER}__"
+    return (
+        "## Past sessions\n"
+        "Earlier conversations with agents in this project aren't in your context. When you're stuck, or the work "
+        f"feels like it was done or tried before, search them with {t}search_sessions: it returns short summaries "
+        "(what each session did, decided, found didn't work and left open), not transcripts. When a summary isn't "
+        f"enough, {t}read_session shows a small part of one; pass a query to land on the part you need. Don't read "
+        "sessions to load context you don't need. Docs stay the place for what should last."
+    )
 
 
 def _organizer_dir():
@@ -401,6 +487,7 @@ class RunManager:
         self._background: set[asyncio.Task] = set()  # work that outlives the run that started it
         self._summaries: dict[int, asyncio.Future] = {}  # run id -> session summary being written
         self._summary_failed: dict[int, float] = {}  # run id -> when writing its summary last failed
+        self._backfills: dict[int, _Backfill] = {}  # project id -> its current or last summary backfill
         self.skills = SkillCatalog(client_factory)  # what the user can pick in the message box
 
     # ------------------------------------------------------------------ lifecycle
@@ -643,45 +730,52 @@ class RunManager:
 
     # ------------------------------------------------------------------ session summaries
 
-    async def summarize_session(self, run_id: int) -> str:
-        """The plain-language summary of the session ending in this run, written once and stored on the run.
+    async def summarize_session(self, run_id: int, agent_entry: bool = False) -> str:
+        """The summary of the session ending in this run, written once and stored on the run.
+
+        Writes both the card line (AgentRun.summary, returned) and the entry for later agents (agent_summary).
+        A run that already has a card line is left alone, unless agent_entry asks for the agent entry it lacks
+        (sessions from before agent entries); its card line is kept then.
 
         Raises LookupError for an unknown run, ValueError when it can't have one (see
         session_summaries.can_summarize, or summaries are off), RuntimeError when writing it failed.
         """
         pending = self._summaries.get(run_id)
         if pending is None:
-            pending = asyncio.ensure_future(self._write_summary(run_id))
+            pending = asyncio.ensure_future(self._write_summary(run_id, agent_entry))
             self._summaries[run_id] = pending
             pending.add_done_callback(lambda _: self._summaries.pop(run_id, None))
         return await asyncio.shield(pending)  # a caller giving up doesn't stop it for the others
 
-    async def _write_summary(self, run_id: int) -> str:
+    async def _write_summary(self, run_id: int, agent_entry: bool) -> str:
         with Session(get_engine()) as s:
             run = s.get(AgentRun, run_id)
             if run is None:
                 raise LookupError("Run not found")
-            if run.summary:
+            if run.summary and (run.agent_summary is not None or not agent_entry):
                 return run.summary
+            card = run.summary
             if not config.session_summaries_enabled():
                 raise ValueError("Session summaries are turned off.")
             if not session_summaries.can_summarize(run):
-                raise ValueError("Only finished task sessions with a wrap-up get a summary.")
+                raise ValueError("Only finished work sessions with a wrap-up get a summary.")
             failed_at = self._summary_failed.get(run_id)
             if failed_at is not None and time.monotonic() - failed_at < SUMMARY_RETRY_SECONDS:
                 raise RuntimeError("Writing this session's summary failed a moment ago; try again later.")
-            prompt = session_summaries.build_prompt(s.get(Task, run.task_id), session_summaries.session_runs(s, run))
+            task = s.get(Task, run.task_id) if run.task_id is not None else None
+            prompt = session_summaries.build_prompt(task, session_summaries.session_runs(s, run))
         try:
-            summary = await session_summaries.generate(prompt, self.client_factory)
+            summary, agent_summary = await session_summaries.generate(prompt, self.client_factory)
         except Exception:
             self._summary_failed[run_id] = time.monotonic()
             raise
         self._summary_failed.pop(run_id, None)
-        self._update_run(run_id, summary=summary)
+        summary = card or summary  # a card line the user has already seen stays as it was
+        self._update_run(run_id, summary=summary, agent_summary=agent_summary)  # "" marks it as written
         return summary
 
     def _summarize_later(self, run_id: int) -> None:
-        """Write a finished task session's summary in the background, so it's there when the user looks."""
+        """Write a finished session's summary in the background, so it's there when the user or an agent looks."""
         if not config.session_summaries_enabled():
             return
 
@@ -689,7 +783,7 @@ class RunManager:
             try:
                 await self.summarize_session(run_id)
             except ValueError:
-                pass  # not a task session, or no wrap-up to summarize
+                pass  # no wrap-up to summarize
             except Exception:  # the task card falls back to the start of the wrap-up
                 log.warning("couldn't summarize the session ending in run %s", run_id, exc_info=True)
 
@@ -697,9 +791,69 @@ class RunManager:
         self._background.add(task)
         task.add_done_callback(self._background.discard)
 
+    def backfill_status(self, project_id: int) -> SummaryBackfill:
+        with Session(get_engine()) as s:
+            missing = len(session_summaries.missing_runs(s, project_id))
+        b = self._backfills.get(project_id)
+        if b is None:
+            return SummaryBackfill(missing=missing)
+        return SummaryBackfill(missing=missing, running=b.running, total=b.total, done=b.done, failed=b.failed, error=b.error)
+
+    def start_backfill(self, project_id: int) -> SummaryBackfill:
+        """Write the summaries the project's older sessions lack, one Claude call at a time, in the background.
+
+        Only on the user's say-so (a button per project), since each one spends some of their plan.
+        Raises ValueError when summaries are turned off.
+        """
+        if not config.session_summaries_enabled():
+            raise ValueError("Session summaries are turned off.")
+        current = self._backfills.get(project_id)
+        if current is None or not current.running:
+            with Session(get_engine()) as s:
+                run_ids = session_summaries.missing_runs(s, project_id)
+            b = _Backfill(total=len(run_ids))
+            b.task = asyncio.create_task(self._backfill(b, run_ids))
+            self._backfills[project_id] = b
+        return self.backfill_status(project_id)
+
+    def stop_backfill(self, project_id: int) -> SummaryBackfill:
+        b = self._backfills.get(project_id)
+        if b is not None and b.task is not None:
+            b.task.cancel()  # a summary already being written still finishes and is kept
+        return self.backfill_status(project_id)
+
+    async def _backfill(self, b: _Backfill, run_ids: list[int]) -> None:
+        in_a_row = 0
+        try:
+            for run_id in run_ids:
+                try:
+                    await self.summarize_session(run_id, agent_entry=True)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    b.failed += 1
+                    in_a_row += 1
+                    log.warning("backfill: couldn't summarize the session ending in run %s: %s", run_id, exc)
+                    if in_a_row >= BACKFILL_MAX_FAILURES_IN_A_ROW:
+                        b.error = f"Stopped after {in_a_row} failures in a row: {exc}"
+                        return
+                else:
+                    b.done += 1
+                    in_a_row = 0
+        finally:
+            if b.done:
+                self._refresh_usage()
+
     # ------------------------------------------------------------------ execution
 
-    def _build_options(self, run: AgentRun, project: Project, task: Task | None, resume: str | None) -> ClaudeAgentOptions:
+    def _build_options(
+        self,
+        run: AgentRun,
+        project: Project,
+        task: Task | None,
+        resume: str | None,
+        setup: workspaces.SetupResult | None = None,
+    ) -> ClaudeAgentOptions:
         async def can_use_tool(tool_name: str, tool_input: dict, _ctx: ToolPermissionContext):
             # Don't ask the user to approve a call that would fail anyway (e.g. settings agents may not change).
             problem = precheck(tool_name, tool_input, run.id)
@@ -737,7 +891,7 @@ class RunManager:
         organize_board = run.purpose == RunPurpose.organize_board
         mercury_tools = MERCURY_TOOLS if organize_board else MERCURY_TOOLS - ORGANIZER_TASK_TOOLS
         if run.purpose != RunPurpose.work:
-            mercury_tools -= SETTINGS_TOOLS  # organizers tidy the board or docs, nothing else
+            mercury_tools -= SETTINGS_TOOLS | SESSION_TOOLS  # organizers tidy the board or docs, nothing else
         move_out_run = None
         if project.scratch and run.purpose == RunPurpose.work:
             move_out_run = MoveOutRun(run.id, lambda target_id: self._move_later.__setitem__(run.id, target_id))
@@ -749,11 +903,14 @@ class RunManager:
                 organize_board=organize_board,
                 settings=run.purpose == RunPurpose.work,
                 move_out_run=move_out_run,
+                sessions=run.purpose == RunPurpose.work,
+                run_id=run.id,
             )
         }
         if run.purpose == RunPurpose.work:
             cwd: str = run.cwd or project.repo_path  # type: ignore[assignment]  (checked in _execute)
-            if run.cwd and project.repo_path and run.cwd != project.repo_path:
+            # A session moved out of Scratch works on the project's own folder too; a worktree one leaves it alone.
+            if run.cwd and project.repo_path and run.cwd != project.repo_path and not run.branch:
                 options["add_dirs"] = [project.repo_path]
             browser = preferences.load().agent_browser
             if browser and not browser_tools.available():
@@ -761,7 +918,16 @@ class RunManager:
                 browser = False
             if browser:
                 mcp_servers[browser_tools.SERVER_NAME] = browser_tools.server_config()
-            append = build_system_append(project, task, *task_family(task), browser=browser, cwd=run.cwd)
+            append = build_system_append(
+                project,
+                task,
+                *task_family(task),
+                browser=browser,
+                cwd=run.cwd,
+                branch=run.branch,
+                base_branch=run.base_branch,
+                setup=setup,
+            )
             system_prompt: Any = {"type": "preset", "preset": "claude_code", "append": append}
             allowed = sorted(mercury_tools)
         else:
@@ -810,7 +976,14 @@ class RunManager:
             scratch.prepare_folder(project)
             personal.prepare_folder(project)
             scratch.prepare_cwd(run.cwd)
-            options = self._build_options(run, project, task, resume)
+            setup = None
+            if self._needs_worktree(run):
+                await self._make_worktree(run, project, task)
+                if project.worktree_setup:
+                    setup = await self._set_up_worktree(run, project.worktree_setup)
+            elif run.branch and run.cwd and not Path(run.cwd).is_dir():
+                raise RuntimeError(f"This session's worktree is gone ({run.cwd}), so it can't be continued.")
+            options = self._build_options(run, project, task, resume, setup)
             client = self.client_factory(options)
             self._clients[run_id] = client
             async with client:
@@ -841,6 +1014,69 @@ class RunManager:
             for aid in self.pending_approvals(run_id):
                 self._approvals.pop(aid, None)
             self._follow_move(run_id)
+
+    @staticmethod
+    def _needs_worktree(run: AgentRun) -> bool:
+        """A worktree session gets its worktree when its first run starts; follow-ups keep their parent's cwd.
+
+        (A follow-up whose parent never got one, from before worktrees were made, stays where its session is.)
+        """
+        return (
+            run.purpose == RunPurpose.work
+            and run.workspace == RunWorkspace.worktree
+            and run.parent_run_id is None
+            and run.cwd is None
+        )
+
+    async def _make_worktree(self, run: AgentRun, project: Project, task: Task | None) -> None:
+        """Create the session's worktree and branch (services/workspaces.py), and point the run at it."""
+        ref = refs.task_ref(project.key, task.number) if task is not None and task.number else None
+        with Session(get_engine()) as s:
+            used = set(
+                s.exec(select(AgentRun.branch).where(AgentRun.project_id == project.id, AgentRun.branch.is_not(None))).all()
+            )
+        try:
+            wt = await asyncio.to_thread(workspaces.create, project, run.id, ref, used)
+        except GitError as e:
+            raise RuntimeError(f"Couldn't create a worktree for this session: {e}") from e
+        run.cwd, run.branch, run.base_branch = wt.cwd, wt.branch, wt.base
+        self._update_run(run.id, cwd=wt.cwd, branch=wt.branch, base_branch=wt.base)
+        self._emit(run.id, "status", {"message": f"Working in a new worktree on branch {wt.branch}, from {wt.base}: {wt.cwd}"})
+        if wt.uncommitted:
+            n = wt.uncommitted
+            self._emit(
+                run.id,
+                "status",
+                {
+                    "message": f"Heads up: the main folder has {n} uncommitted change{'s' if n != 1 else ''}. "
+                    f"They stay there: this worktree starts from the last commit on {wt.base}.",
+                    "warning": True,
+                },
+            )
+
+    async def _set_up_worktree(self, run: AgentRun, command: str) -> workspaces.SetupResult:
+        """Run the project's worktree setup command in the new worktree before the agent starts (MER-86).
+
+        A failure doesn't stop the session: the user sees a warning with the end of the output, and the agent is
+        told, since plenty of work doesn't need the dependencies. Cancelling the run stops the command.
+        """
+        assert run.cwd
+        self._emit(run.id, "status", {"message": f"Setting up the worktree: {command}"})
+        try:
+            proc, script = workspaces.start_setup(command, run.cwd)
+        except OSError as e:
+            result = workspaces.SetupResult(command=command, ok=False, seconds=0, exit_code=None, tail=str(e))
+        else:
+            try:
+                result = await asyncio.to_thread(workspaces.wait_setup, proc, command, script)
+            except asyncio.CancelledError:
+                workspaces.stop_setup(proc)
+                raise
+        payload: dict[str, Any] = {"message": result.describe()}
+        if not result.ok:
+            payload.update(warning=True, output=result.tail)
+        self._emit(run.id, "status", payload)
+        return result
 
     def _follow_move(self, run_id: int) -> None:
         """A scratch conversation that moved its work to a project, itself included, goes there once it's done."""

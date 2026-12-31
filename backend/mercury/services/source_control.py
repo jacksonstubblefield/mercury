@@ -10,7 +10,7 @@ import subprocess
 from pathlib import Path
 from typing import Literal
 
-from .gitinfo import GitError
+from .gitinfo import GitError, friendly_error
 
 LOCAL_TIMEOUT = 30
 # Push, pull and fetch talk to a server, and commit may run hooks.
@@ -72,6 +72,8 @@ def repo_root(repo_path: str) -> str | None:
         raise GitError(f"Folder not found: {repo_path}")
     proc = _run(repo_path, "rev-parse", "--show-toplevel", ok=(0, 128))
     if proc.returncode != 0:
+        if "not a git repository" not in proc.stderr.lower():  # e.g. dubious ownership: don't offer `git init`
+            raise GitError(friendly_error(proc.stderr.strip(), repo_path))
         return None
     return proc.stdout.strip() or None
 
@@ -204,12 +206,19 @@ def _empty_tree(root: str) -> str:
     return _git(root, "hash-object", "-t", "tree", "--stdin", input="").strip()
 
 
-def changes_since_commit(root: str, path: str) -> dict:
-    """Everything that differs in one file since the last commit, staged or not, new or deleted."""
+def changes_since_commit(root: str, path: str, since: str | None = None) -> dict:
+    """Everything that differs in one file since the last commit (or the commit `since`), staged or not, new or deleted."""
     rel = relative_path(root, path)
     exists = (Path(root) / rel).is_file()
     tracked = bool(_git(root, "ls-files", "--", rel).strip())
     base = ["diff", "--no-color", "--no-ext-diff"]
+    if since:
+        # In `since` or tracked now: diff against it (a file deleted since shows as deleted).
+        in_since = bool(_git(root, "ls-tree", "--name-only", since, "--", rel).strip())
+        if in_since or tracked:
+            text = _git(root, *base, since, "--", rel)
+            truncated = len(text) > MAX_DIFF_CHARS
+            return {"path": rel, "tracked": True, "exists": exists, "diff": text[:MAX_DIFF_CHARS], "truncated": truncated}
     if tracked:
         has_head = _run(root, "rev-parse", "--verify", "-q", "HEAD", ok=(0, 1)).returncode == 0
         text = _git(root, *base, "HEAD" if has_head else _empty_tree(root), "--", rel)

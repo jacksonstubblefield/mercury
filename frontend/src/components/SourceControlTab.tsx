@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api } from "../api";
 import { useLoader, usePolling } from "../hooks";
+import { ChangeSummaryBox, SummarizeButton, useChangeSummary } from "./ChangeSummary";
 import { DiffTable, parseDiff } from "./Diff";
 import { OpenInVSCode } from "./OpenInVSCode";
+import { WorktreesGroup } from "./ProjectWorktrees";
 import type { DiffKind, Project, ScmFile, ScmRepoStatus, ScmStatus } from "../types";
 
 interface Selection {
@@ -16,6 +18,13 @@ type Notice = { kind: "error" | "info"; text: string };
 const LETTER_CLASS: Record<string, string> = { M: "mod", T: "mod", A: "add", U: "add", D: "del", R: "ren", C: "ren", "!": "del" };
 
 const KIND_LABEL: Record<DiffKind, string> = { staged: "Staged", unstaged: "Working tree", untracked: "Untracked" };
+
+/** What each diff shows, for the change summary. */
+const KIND_SOURCE: Record<DiffKind, string> = {
+  staged: "staged changes (the index against the last commit)",
+  unstaged: "unstaged changes in the working tree",
+  untracked: "a new file that isn't tracked by git yet",
+};
 
 function draftKey(projectId: number) {
   return `mercury.commitDraft.${projectId}`;
@@ -40,7 +49,8 @@ function writeDraft(projectId: number, value: string) {
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
-export function SourceControlTab({ project }: { project: Project }) {
+/** `onOpenRun` opens a session from the Worktrees list. */
+export function SourceControlTab({ project, onOpenRun }: { project: Project; onOpenRun?: (runId: number) => void }) {
   const status = useLoader<ScmStatus | null>(
     () => (project.repo_path ? api.scmStatus(project.id) : Promise.resolve(null)),
     [project.id, project.repo_path],
@@ -303,6 +313,7 @@ export function SourceControlTab({ project }: { project: Project }) {
             empty={repo.staged.length === 0 && repo.conflicted.length === 0 ? "No changes. The working tree is clean." : undefined}
           />
           {repo.truncated && <p className="faint scm-hint">Showing the first 5,000 files. Add a .gitignore to hide build output.</p>}
+          <WorktreesGroup project={project} onOpenRun={onOpenRun} />
         </div>
       </div>
 
@@ -406,6 +417,14 @@ function DiffView({
   }, [statusData]);
 
   const lines = useMemo(() => (diff.data ? parseDiff(diff.data.diff) : []), [diff.data]);
+  // Only the diff of the file on screen: a reload can briefly hold the previous file's.
+  const current = diff.data && selection && diff.data.path === selection.path && diff.data.kind === selection.kind ? diff.data : null;
+  const summary = useChangeSummary(
+    projectId,
+    selection ? (selection.orig_path ? `${selection.orig_path} → ${selection.path}` : selection.path) : "",
+    current ? current.diff : null,
+    selection ? KIND_SOURCE[selection.kind] : "",
+  );
 
   if (!selection) {
     return <div className="scm-diff empty">Select a file to see its changes.</div>;
@@ -416,9 +435,11 @@ function DiffView({
         <code>{selection.orig_path ? `${selection.orig_path} → ${selection.path}` : selection.path}</code>
         <span className="faint">{KIND_LABEL[selection.kind]}</span>
         <span className="spacer" />
+        <SummarizeButton s={summary} />
         <OpenInVSCode path={`${statusData.root}/${selection.path}`} folder={folder} />
       </div>
       <div className="scm-diff-body">
+        <ChangeSummaryBox s={summary} />
         {diff.error && <p className="error-text" style={{ padding: 12 }}>{diff.error}</p>}
         {diff.data && lines.length === 0 && <p className="faint" style={{ padding: 12 }}>No textual changes.</p>}
         {lines.length > 0 && <DiffTable lines={lines} />}

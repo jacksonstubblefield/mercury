@@ -9,6 +9,7 @@ import { SettingsPage } from "./components/SettingsPage";
 import { Sidebar, type Page } from "./components/Sidebar";
 import { UsageGauge } from "./components/UsageGauge";
 import { UsagePage } from "./components/UsagePage";
+import { FocusModeProvider, useFocusModeState } from "./focusMode";
 import { useAgentNotifications } from "./notifications";
 import { useClaudeUsage } from "./usage";
 
@@ -33,7 +34,12 @@ export default function App() {
   const reloadAttention = attention.reload;
   usePolling(reloadAttention, 3000);
   useAgentNotifications(attention.data, projects.data);
+  // The conversations the user had last, so they can get back to one after looking around (sidebar Recent).
+  const recent = useLoader(() => api.recentSessions(), []);
+  const reloadRecent = recent.reload;
+  usePolling(reloadRecent, 5000);
   const usage = useClaudeUsage();
+  const focusMode = useFocusModeState();
 
   // A session to open in its project's Agents tab (from the sidebar or a notification).
   const [openSession, setOpenSession] = useState<(FocusRequest & { projectId: number }) | null>(null);
@@ -61,10 +67,12 @@ export default function App() {
   const onChanged = useCallback(() => {
     void reloadProjects();
     void reloadAttention();
-  }, [reloadProjects, reloadAttention]);
+    void reloadRecent();
+  }, [reloadProjects, reloadAttention, reloadRecent]);
 
   return (
-    <div className="app">
+    <FocusModeProvider value={focusMode.value}>
+    <div className={`app ${focusMode.active ? "focus-mode" : ""}`}>
       <Sidebar
         projects={projects.data ?? []}
         selectedId={selectedId}
@@ -84,6 +92,7 @@ export default function App() {
         page={page}
         onOpenPage={setPage}
         sessions={attention.data ?? []}
+        recent={recent.data ?? []}
         onOpenSession={(s) => openRun(s.project_id, s.run_id)}
       />
       <main className="main">
@@ -135,5 +144,6 @@ export default function App() {
         />
       )}
     </div>
+    </FocusModeProvider>
   );
 }

@@ -85,6 +85,11 @@ export function HaveTime({ projectId, onOpenTask, onClose }: Props) {
         </>
       ) : (
         <>
+          {/* Says what the panel is for, so the first click isn't a mystery (MER-50). */}
+          <p className="muted">
+            Say how long you've got and Mercury picks one task from this board that fits, with a small first step to get
+            going. Nothing gets scheduled or saved.
+          </p>
           {pick === null && (
             <p className="faint">
               {passed.length > 0 ? "Those are all the ideas for now. Pick a time to go through them again." : "Nothing to pick from right now. Enjoy your time!"}

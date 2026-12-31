@@ -7,9 +7,10 @@ import { Markdown } from "./Markdown";
 interface Props {
   project: Project;
   onOpenRun: (id: number) => void;
+  onOpenSourceControl: () => void;
 }
 
-export function OverviewTab({ project, onOpenRun }: Props) {
+export function OverviewTab({ project, onOpenRun, onOpenSourceControl }: Props) {
   const tasks = useLoader(() => api.tasks(project.id), [project.id]);
   const runs = useLoader(() => api.runs(project.id), [project.id]);
   const git = useLoader(
@@ -44,7 +45,15 @@ export function OverviewTab({ project, onOpenRun }: Props) {
           <h3>Repository</h3>
           {!project.repo_path && <p className="faint">Link a local folder in Settings to see git status and run agents.</p>}
           {git.error && <p className="error-text">{git.error}</p>}
-          {git.data && (
+          {git.data && !git.data.is_repo && (
+            <>
+              <p className="muted">This folder isn't a git repository yet, so there's no history to show.</p>
+              <button className="btn small" onClick={onOpenSourceControl}>
+                Set it up in Source Control
+              </button>
+            </>
+          )}
+          {git.data?.is_repo && (
             <>
               <div className="row muted" style={{ marginBottom: 8, flexWrap: "wrap" }}>
                 <span>
@@ -73,6 +82,7 @@ export function OverviewTab({ project, onOpenRun }: Props) {
                 ))}
                 {git.data.commits.length === 0 && <li className="faint">No commits yet.</li>}
               </ul>
+              {!git.data.remote && <p className="faint" style={{ marginBottom: 0 }}>No remote yet, so commits only live on this computer.</p>}
             </>
           )}
         </div>

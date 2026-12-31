@@ -18,7 +18,7 @@ from ..models import (
     TaskStatus,
     utcnow,
 )
-from ..services import attachments, gitinfo, personal, projects, refs, scratch
+from ..services import attachments, gitinfo, personal, projects, refs, scratch, source_control, workspaces, worktree_cleanup
 from .deps import SessionDep, get_project_or_404
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -76,10 +76,18 @@ def reorder_projects(body: ProjectOrder, session: SessionDep):
     return [_to_read(session, p) for p in _ordered(session)]
 
 
+def _setup_command(command: str | None) -> str | None:
+    try:
+        return workspaces.clean_setup_command(command)
+    except workspaces.WorkspaceError as e:
+        raise HTTPException(400, str(e)) from e
+
+
 @router.post("", response_model=ProjectRead, status_code=201)
 def create_project(body: ProjectCreate, session: SessionDep):
     key = _check_key(session, body.key) if body.key else None  # None: refs generates one
-    return _to_read(session, projects.create(session, body.model_copy(update={"key": key})))
+    setup = _setup_command(body.worktree_setup)
+    return _to_read(session, projects.create(session, body.model_copy(update={"key": key, "worktree_setup": setup})))
 
 
 @router.get("/{project_id}", response_model=ProjectRead)
@@ -91,6 +99,10 @@ def get_project(project_id: int, session: SessionDep):
 def update_project(project_id: int, body: ProjectUpdate, session: SessionDep):
     project = get_project_or_404(session, project_id)
     changes = body.model_dump(exclude_unset=True)
+    if "default_workspace" in changes and changes["default_workspace"] is None:
+        del changes["default_workspace"]  # it always has a value; null leaves it as it is
+    if "worktree_setup" in changes:
+        changes["worktree_setup"] = _setup_command(changes["worktree_setup"])
     if "key" in changes:
         changes["key"] = _check_key(session, changes["key"], project_id)
     if project.scratch:
@@ -130,6 +142,11 @@ def delete_project(project_id: int, session: SessionDep):
         .where(AgentRun.project_id == project_id, AgentEvent.kind == "queued_message")
     ).all()
     images += [name for payload in queued for name in json.loads(payload)["images"]]
+    # Its worktree folders go with it; their branches stay in the repo with any committed work (MER-87).
+    if any(run.branch for run in runs) or worktree_cleanup.has_folder(project):
+        if worktree_cleanup.busy_sessions(session, project):
+            raise HTTPException(409, "Claude is still working in one of this project's worktrees. Stop it first.")
+        worktree_cleanup.remove_for_project(session, project)
     session.delete(project)
     session.commit()
     attachments.delete(images)
@@ -141,6 +158,23 @@ def project_git(project_id: int, session: SessionDep):
     if not project.repo_path:
         raise HTTPException(400, "This project has no local repository folder.")
     try:
-        return gitinfo.repo_summary(project.repo_path)
+        return {"is_repo": True, **gitinfo.repo_summary(project.repo_path)}
+    except gitinfo.NotARepoError:
+        return {"is_repo": False}  # a normal state for a new project, not an error
     except gitinfo.GitError as exc:
         raise HTTPException(400, str(exc)) from exc
+
+
+@router.get("/{project_id}/worktree-support")
+def worktree_support(project_id: int, session: SessionDep):
+    """Whether this project's sessions can run in their own git worktree. The UI hides the choice when not."""
+    project = get_project_or_404(session, project_id)
+    reason = workspaces.worktree_unavailable_reason(project)
+    uncommitted = 0
+    if reason is None:  # so New session can say what won't come along
+        try:
+            root = source_control.repo_root(project.repo_path)
+            uncommitted = workspaces.uncommitted_count(root) if root else 0
+        except gitinfo.GitError:
+            pass
+    return {"available": reason is None, "reason": reason, "uncommitted": uncommitted}

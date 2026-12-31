@@ -13,9 +13,12 @@ the run's project, so an agent can't touch other projects:
 - Settings (Mercury's app-wide settings, in work runs only): get_settings is always
   allowed; update_settings goes through the approval rules like delete_doc. Both
   also respect the user's Settings > Agent access (services/preferences.py).
-- Moving out (in Scratch's work runs only, services/move_out.py): list_projects, list_sessions and
-  read_session are always allowed; create_project and move_to_project go through the approval
-  rules. They're the exception to the project scope: they hand Scratch's work to a project.
+- Past sessions (in work runs only, services/session_index.py): search_sessions finds earlier
+  conversations by their summaries, and read_session shows a small part of one. Both are read-only
+  and always allowed. Scratch's runs read more at once, for moving conversations out.
+- Moving out (in Scratch's work runs only, services/move_out.py): list_projects and list_sessions
+  are always allowed; create_project and move_to_project go through the approval rules. They're the
+  exception to the project scope: they hand Scratch's work to a project.
 - Appearance (in work runs only, services/themes.py): get_appearance is always allowed;
   create_theme, update_theme, delete_theme and set_appearance go through the approval
   rules. System themes can't be changed or deleted. Agent access applies here too.
@@ -47,7 +50,7 @@ from ..models import (
     utcnow,
 )
 from . import appearance as appearance_store
-from . import attachments, doc_collections, doc_store, move_out, preferences, refs, task_tree, themes
+from . import attachments, doc_collections, doc_store, move_out, preferences, refs, session_index, task_tree, themes
 
 SERVER_NAME = "mercury"
 TASK_TOOL_NAMES = ("list_tasks", "create_task", "update_task", "view_task_images")
@@ -68,9 +71,11 @@ DOC_TOOL_NAMES = (
 APPEARANCE_CHANGE_TOOL_NAMES = ("create_theme", "update_theme", "delete_theme", "set_appearance")
 # Only in work runs.
 SETTINGS_TOOL_NAMES = ("get_settings", "update_settings", "get_appearance", *APPEARANCE_CHANGE_TOOL_NAMES)
+# Only in work runs.
+SESSION_TOOL_NAMES = ("search_sessions", "read_session")
 MOVE_OUT_CHANGE_TOOL_NAMES = ("create_project", "move_to_project")
 # Only in Scratch's work runs.
-MOVE_OUT_TOOL_NAMES = ("list_projects", "list_sessions", "read_session", *MOVE_OUT_CHANGE_TOOL_NAMES)
+MOVE_OUT_TOOL_NAMES = ("list_projects", "list_sessions", *MOVE_OUT_CHANGE_TOOL_NAMES)
 # Tools that go through Mercury's normal approval rules instead of always being allowed.
 ASK_TOOL_NAMES = ("delete_doc", "update_settings", *APPEARANCE_CHANGE_TOOL_NAMES, *MOVE_OUT_CHANGE_TOOL_NAMES)
 
@@ -82,11 +87,17 @@ def qualified(name: str) -> str:
 
 QUALIFIED_TOOL_NAMES = frozenset(
     qualified(n)
-    for n in TASK_TOOL_NAMES + ORGANIZER_TASK_TOOL_NAMES + DOC_TOOL_NAMES + SETTINGS_TOOL_NAMES + MOVE_OUT_TOOL_NAMES
+    for n in TASK_TOOL_NAMES
+    + ORGANIZER_TASK_TOOL_NAMES
+    + DOC_TOOL_NAMES
+    + SETTINGS_TOOL_NAMES
+    + SESSION_TOOL_NAMES
+    + MOVE_OUT_TOOL_NAMES
 )
 PREAPPROVED_TOOL_NAMES = QUALIFIED_TOOL_NAMES - {qualified(n) for n in ASK_TOOL_NAMES}
 ORGANIZER_TASK_TOOLS = frozenset(qualified(n) for n in ORGANIZER_TASK_TOOL_NAMES)
 SETTINGS_TOOLS = frozenset(qualified(n) for n in SETTINGS_TOOL_NAMES)
+SESSION_TOOLS = frozenset(qualified(n) for n in SESSION_TOOL_NAMES)
 MOVE_OUT_TOOLS = frozenset(qualified(n) for n in MOVE_OUT_TOOL_NAMES)
 
 MAX_LISTED_DESCRIPTION = 400
@@ -1326,34 +1337,6 @@ def build_move_out_tools(project_id: int, run: MoveOutRun) -> list[SdkMcpTool[An
             return _ok(move_out.sessions(s, project_id))
 
     @tool(
-        "read_session",
-        "Read one of Scratch's conversations: what the user and Claude said, and which files it edited (no tool "
-        "output). A long one is cut to its end; pass start=true for its beginning.",
-        {
-            "type": "object",
-            "properties": {
-                "session": {"type": "integer", "description": "The session's id, from list_sessions."},
-                "start": {"type": "boolean", "description": "Read the beginning of a long one instead of the end."},
-            },
-            "required": ["session"],
-        },
-        annotations=ToolAnnotations(readOnlyHint=True),
-    )
-    async def read_session(args: dict[str, Any]) -> dict[str, Any]:
-        with Session(get_engine()) as s:
-            try:
-                found = move_out.find_session(s, project_id, args.get("session"))
-            except move_out.MoveError as exc:
-                return _error(str(exc))
-            text = move_out.transcript(s, move_out.chain_of(s, found))
-        if len(text) > READ_LIMIT_CHARS:
-            if args.get("start"):
-                text = text[:READ_LIMIT_CHARS] + "\n[the rest is cut]"
-            else:
-                text = "[the beginning is cut; pass start=true to read it]\n" + text[-READ_LIMIT_CHARS:]
-        return {"content": [{"type": "text", "text": text}]}
-
-    @tool(
         "create_project",
         "Create a project for work that has outgrown Scratch. Only once the user has agreed to it, its name and its "
         "folder. Unless the run is in full-auto mode, the user approves it.",
@@ -1440,7 +1423,96 @@ def build_move_out_tools(project_id: int, run: MoveOutRun) -> list[SdkMcpTool[An
             run.move_when_done(target_id)
         return _ok(result)
 
-    return [list_projects, list_sessions, read_session, create_project, move_to_project]
+    return [list_projects, list_sessions, create_project, move_to_project]
+
+
+def build_session_tools(project_id: int, run_id: int | None = None) -> list[SdkMcpTool[Any]]:
+    """search_sessions and read_session over this project's conversations (services/session_index.py).
+
+    run_id: the run they're for; its own conversation is left out of searches."""
+    with Session(get_engine()) as s:
+        project = s.get(Project, project_id)
+        scratch = bool(project and project.scratch)
+    # Moving a conversation out of Scratch needs more of it than finding an earlier decision does.
+    read_chars = READ_LIMIT_CHARS if scratch else session_index.READ_CHARS
+
+    @tool(
+        "search_sessions",
+        "Search this project's past agent sessions (conversations with Claude, earlier than this one) by their short "
+        "summaries, to find out whether something was already done, decided or tried. Each match has the session's "
+        "id, date, linked task, opening message and summary (Did / Decided / Didn't work / Left), never the "
+        "transcript. Matches words and meaning; exact names (a feature, file, error, task id) help. Without a query, "
+        "lists the latest sessions. Docs (search_docs) hold what was meant to last, so they come first; this is for "
+        "when you're stuck or the work feels like it was done before.",
+        {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What you're looking for. Leave out to list the latest."},
+                "task": {**_TASK_ID, "description": "Only sessions linked to this task, e.g. \"MER-12\"."},
+                "limit": {
+                    "type": "integer",
+                    "description": f"Default {session_index.SEARCH_LIMIT}, at most {session_index.MAX_SEARCH_LIMIT}.",
+                },
+            },
+        },
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def search_sessions(args: dict[str, Any]) -> dict[str, Any]:
+        def run() -> list[dict[str, Any]]:
+            with Session(get_engine()) as s:
+                return session_index.search(
+                    s,
+                    project_id,
+                    str(args.get("query") or ""),
+                    task=args.get("task"),
+                    limit=args.get("limit") or session_index.SEARCH_LIMIT,
+                    exclude_run=run_id,
+                )
+
+        try:
+            found = await asyncio.to_thread(run)  # embedding new summaries takes a moment
+        except LookupError as exc:
+            return _error(str(exc))
+        if not found:
+            return _ok({"sessions": [], "note": "No earlier session matches. Try other words, or search_docs."})
+        data: dict[str, Any] = {"sessions": found}
+        if any(not f.get("summary") for f in found):
+            data["note"] = "Sessions without a summary (older ones, or ones that didn't finish) only match on their task and opening message."
+        return _ok(data)
+
+    @tool(
+        "read_session",
+        f"Read part of one of this project's past sessions: what the user and Claude said and which files it edited "
+        f"(no tool output), at most about {read_chars:,} characters. Pass query to jump to the part that matches it; "
+        "otherwise a long session is cut to its end (start=true for its beginning). For the rare \"what exactly did "
+        "we try?\" question that a search_sessions summary doesn't answer, not for loading context.",
+        {
+            "type": "object",
+            "properties": {
+                "session": {"type": "integer", "description": "The session's id, from search_sessions."},
+                "query": {"type": "string", "description": "Show the part that best matches this."},
+                "start": {"type": "boolean", "description": "Without a query: read the beginning instead of the end."},
+            },
+            "required": ["session"],
+        },
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def read_session(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            try:
+                text = session_index.read(
+                    s,
+                    project_id,
+                    args.get("session"),
+                    query=str(args.get("query") or ""),
+                    start=bool(args.get("start")),
+                    limit=read_chars,
+                )
+            except LookupError as exc:
+                return _error(str(exc))
+        return {"content": [{"type": "text", "text": text}]}
+
+    return [search_sessions, read_session]
 
 
 def build_mercury_server(
@@ -1448,12 +1520,17 @@ def build_mercury_server(
     organize_board: bool = False,
     settings: bool = False,
     move_out_run: MoveOutRun | None = None,
+    sessions: bool = False,
+    run_id: int | None = None,
 ):
+    """settings, sessions: the tools only work runs get. run_id: the run the server is for."""
     tools = build_task_tools(project_id) + build_doc_tools(project_id)
     if organize_board:
         tools += build_organizer_task_tools(project_id)
     if settings:
         tools += build_settings_tools() + build_appearance_tools()
+    if sessions:
+        tools += build_session_tools(project_id, run_id)
     if move_out_run is not None:
         tools += build_move_out_tools(project_id, move_out_run)
     return create_sdk_mcp_server(name=SERVER_NAME, tools=tools)

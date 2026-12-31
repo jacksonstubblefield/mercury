@@ -11,6 +11,23 @@ class GitError(RuntimeError):
     pass
 
 
+class NotARepoError(GitError):
+    """The folder exists but isn't inside a git repository."""
+
+
+def friendly_error(stderr: str, repo: str) -> str:
+    """Turn git's terse "fatal: ..." output into something a person can act on."""
+    low = stderr.lower()
+    if "not a git repository" in low:
+        return f"Not a git repository: {repo}"
+    if "dubious ownership" in low:
+        return (
+            "git won't read this folder because it belongs to another Windows user. "
+            f"Run `git config --global --add safe.directory \"{repo}\"` to trust it."
+        )
+    return stderr.removeprefix("fatal: ")
+
+
 def _git(repo: str, *args: str) -> str:
     try:
         proc = subprocess.run(
@@ -26,7 +43,10 @@ def _git(repo: str, *args: str) -> str:
     except subprocess.TimeoutExpired as exc:
         raise GitError(f"git {' '.join(args)} timed out") from exc
     if proc.returncode != 0:
-        raise GitError(proc.stderr.strip() or f"git {' '.join(args)} failed")
+        err = proc.stderr.strip()
+        if "not a git repository" in err.lower():
+            raise NotARepoError(friendly_error(err, repo))
+        raise GitError(friendly_error(err, repo) if err else f"git {' '.join(args)} failed")
     return proc.stdout
 
 
@@ -41,7 +61,7 @@ def repo_summary(repo_path: str, commit_limit: int = 15) -> dict:
     if not path.is_dir():
         raise GitError(f"Folder not found: {repo_path}")
     if _git(repo_path, "rev-parse", "--is-inside-work-tree").strip() != "true":
-        raise GitError(f"Not a git repository: {repo_path}")
+        raise NotARepoError(f"Not a git repository: {repo_path}")
 
     try:
         branch = _git(repo_path, "rev-parse", "--abbrev-ref", "HEAD").strip()

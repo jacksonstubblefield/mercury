@@ -1,7 +1,8 @@
 // Mercury desktop shell: starts the Python backend, then shows the UI in a window.
 //
 //   electron .          -> backend serves the built frontend (frontend/dist) on a free port
-//   electron . --dev    -> backend on :8765, UI from the Vite dev server on :5173 (hot reload)
+//   electron . --dev    -> backend on :8765, UI from the Vite dev server on :5173 (hot reload);
+//                          MERCURY_PORT / MERCURY_UI_PORT change them (scripts/dev.cjs)
 //   installed app       -> same as `electron .`, but with the Python and UI bundled in resources/
 //                          (built by `npm run release`)
 
@@ -16,7 +17,7 @@ const { openInVSCode } = require("./vscode.cjs");
 const ROOT = path.resolve(__dirname, "..");
 const DEV = process.argv.includes("--dev");
 const PACKAGED = app.isPackaged;
-const VITE_URL = "http://127.0.0.1:5173";
+const VITE_URL = `http://127.0.0.1:${process.env.MERCURY_UI_PORT || 5173}`;
 const DATA_DIR = process.env.MERCURY_DATA_DIR || path.join(os.homedir(), ".mercury");
 // The installed app has no terminal, so the backend's output goes here (overwritten each launch).
 const BACKEND_LOG = path.join(DATA_DIR, "backend.log");

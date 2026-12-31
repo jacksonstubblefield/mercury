@@ -3,7 +3,9 @@ import { api } from "../api";
 import { MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, modelInfo } from "../agentModels";
 import { PROJECT_KEY_RE } from "../refs";
-import type { AgentModel, PermissionMode, Preferences, Project, ProjectKind, ProjectStatus } from "../types";
+import { WORKSPACES, useWorktreeSupport, workspaceInfo } from "../workspaces";
+import { SummaryBackfillSection } from "./SummaryBackfillSection";
+import type { AgentModel, PermissionMode, Preferences, Project, ProjectKind, ProjectStatus, RunWorkspace } from "../types";
 
 const COLORS = ["#7c8cff", "#4fd18b", "#f0b44c", "#ff6b6b", "#4cc9f0", "#c77dff", "#ff9f68", "#9aa1b2"];
 
@@ -30,6 +32,10 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
   const [color, setColor] = useState(project?.color ?? COLORS[0]);
   const [mode, setMode] = useState<PermissionMode | null>(project?.default_permission_mode ?? null);
   const [model, setModel] = useState<AgentModel | null>(project?.default_model ?? null);
+  const [workspace, setWorkspace] = useState<RunWorkspace>(project?.default_workspace ?? "shared");
+  const [worktreeSetup, setWorktreeSetup] = useState(project?.worktree_setup ?? "");
+  // Checked against the saved project, so the choice shows for a coding project whose saved folder is a git repo.
+  const worktreeOk = !!useWorktreeSupport(project)?.available && !personal && repoPath.trim() === (project?.repo_path ?? "");
   const [appPrefs, setAppPrefs] = useState<Preferences | null>(null);
   const appMode = appPrefs?.default_permission_mode;
   const appModel = appPrefs?.default_model;
@@ -85,6 +91,8 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
       color,
       default_permission_mode: mode,
       default_model: model,
+      default_workspace: workspace,
+      worktree_setup: worktreeSetup.trim() || null,
       ...(key && key !== project?.key ? { key } : {}),
     };
     try {
@@ -97,9 +105,27 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
   }
 
   async function remove() {
-    if (!project || !confirm(`Delete "${project.name}" and all its tasks, docs and agent runs? Files on disk are not touched.`)) return;
-    await api.deleteProject(project.id);
-    onDeleted?.();
+    if (!project) return;
+    // Its worktree folders go with it (MER-87); their branches stay in the repo.
+    let worktrees = "";
+    if (project.kind === "code" && project.repo_path) {
+      const found = await api.projectWorktrees(project.id).catch(() => null);
+      const mine = (found?.entries ?? []).filter((e) => e.mercury && e.kind !== "branch" && !e.missing);
+      if (mine.length) {
+        const dirty = mine.filter((e) => e.uncommitted).length;
+        worktrees =
+          `\n\nIts ${mine.length === 1 ? "worktree folder is" : `${mine.length} worktree folders are`} deleted too` +
+          (dirty ? `, with the uncommitted changes in ${dirty === 1 ? "one of them" : `${dirty} of them`}` : "") +
+          ". Their branches stay in the repo.";
+      }
+    }
+    if (!confirm(`Delete "${project.name}" and all its tasks, docs and agent runs? Files in the project's folder are not touched.${worktrees}`)) return;
+    try {
+      await api.deleteProject(project.id);
+      onDeleted?.();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
   }
 
   return (
@@ -225,6 +251,36 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
             {modeInfo(mode)?.hint}
           </p>
         )}
+
+        {worktreeOk && (
+          <>
+            <label>Where new agent sessions run</label>
+            <select value={workspace} onChange={(e) => setWorkspace(e.target.value as RunWorkspace)}>
+              {WORKSPACES.map((w) => (
+                <option key={w.value} value={w.value}>
+                  {w.label}
+                </option>
+              ))}
+            </select>
+            <p className="faint" style={{ fontSize: 12, margin: "4px 0 0" }}>
+              {workspaceInfo(workspace)?.hint} You can pick for each session in Set up run.
+            </p>
+
+            <label>Set up new worktrees with (optional)</label>
+            <input
+              value={worktreeSetup}
+              onChange={(e) => setWorktreeSetup(e.target.value)}
+              placeholder="npm install"
+              style={{ fontFamily: "var(--mono, monospace)" }}
+            />
+            <p className="faint" style={{ fontSize: 12, margin: "4px 0 0" }}>
+              A new worktree only has what's committed, so no node_modules or .venv. This command runs in it before
+              the agent starts (in cmd on Windows). Leave it blank and the agent installs things only if it needs to.
+            </p>
+          </>
+        )}
+
+        {project && <SummaryBackfillSection projectId={project.id} />}
 
         <div className="row" style={{ alignItems: "flex-start", gap: 24 }}>
           {!scratch && (

@@ -24,6 +24,7 @@ import type {
   Preferences,
   Project,
   ProjectInput,
+  RunWorkspace,
   ScmActionResult,
   ScmDiff,
   ScmFileChanges,
@@ -31,11 +32,17 @@ import type {
   ScmRepoStatus,
   ScmStatus,
   SessionAttention,
+  SummaryBackfill,
   SkillInfo,
   Task,
   TaskChanges,
   TaskSuggestion,
   Theme,
+  WorktreeMergeResult,
+  ProjectWorktrees,
+  WorktreePullRequest,
+  WorktreeStatus,
+  WorktreeSupport,
 } from "./types";
 
 export class ApiError extends Error {
@@ -100,6 +107,8 @@ export const api = {
   suggestProjectKey: (name: string) =>
     get<{ key: string }>(`/api/projects/suggest-key?name=${encodeURIComponent(name)}`),
   git: (id: number) => get<GitSummary>(`/api/projects/${id}/git`),
+  /** Not for personal projects, Scratch or folders that aren't git repos. Runs git, so fetch it when needed. */
+  worktreeSupport: (id: number) => get<WorktreeSupport>(`/api/projects/${id}/worktree-support`),
 
   tasks: (projectId: number) => get<Task[]>(`/api/projects/${projectId}/tasks`),
   createTask: (projectId: number, body: TaskChanges) => post<Task>(`/api/projects/${projectId}/tasks`, body),
@@ -168,11 +177,33 @@ export const api = {
   scmPull: (projectId: number) => post<ScmActionResult>(`/api/projects/${projectId}/scm/pull`),
   scmFetch: (projectId: number) => post<ScmActionResult>(`/api/projects/${projectId}/scm/fetch`),
   scmGenerateMessage: (projectId: number) => post<{ message: string }>(`/api/projects/${projectId}/scm/generate-message`),
+  scmSummarizeChange: (projectId: number, body: { path: string; diff: string; source?: string }) =>
+    post<{ summary: string }>(`/api/projects/${projectId}/scm/summarize-change`, body),
 
   runs: (projectId: number, taskId?: number) =>
     get<AgentRun[]>(`/api/projects/${projectId}/runs${taskId == null ? "" : `?task_id=${taskId}`}`),
   run: (id: number) => get<AgentRun>(`/api/runs/${id}`),
   runEvents: (id: number) => get<AgentEvent[]>(`/api/runs/${id}/events`),
+  // A worktree session's branch, and finishing it (MER-85). Any run of the session works.
+  worktreeStatus: (runId: number) => get<WorktreeStatus>(`/api/runs/${runId}/worktree`),
+  worktreeFileChanges: (runId: number, path: string) =>
+    get<ScmFileChanges>(`/api/runs/${runId}/worktree/file-changes?${new URLSearchParams({ path })}`),
+  worktreeFile: (runId: number, path: string) => get<ScmFileContent>(`/api/runs/${runId}/worktree/file?${new URLSearchParams({ path })}`),
+  worktreeCommit: (runId: number, message: string) =>
+    post<{ sha: string; output: string; status: WorktreeStatus }>(`/api/runs/${runId}/worktree/commit`, { message }),
+  worktreeGenerateMessage: (runId: number) => post<{ message: string }>(`/api/runs/${runId}/worktree/generate-message`),
+  worktreeMerge: (runId: number) => post<WorktreeMergeResult>(`/api/runs/${runId}/worktree/merge`),
+  worktreePullRequest: (runId: number) => get<{ pr: WorktreePullRequest | null }>(`/api/runs/${runId}/worktree/pull-request`),
+  worktreeOpenPullRequest: (runId: number, body: { title: string; body: string }) =>
+    post<{ url: string; created: boolean; output: string; status: WorktreeStatus }>(`/api/runs/${runId}/worktree/pull-request`, body),
+  worktreeDiscard: (runId: number) => post<WorktreeStatus>(`/api/runs/${runId}/worktree/discard`),
+  // A project's worktrees and their sessions, and cleaning up old ones (MER-87).
+  projectWorktrees: (projectId: number) => get<ProjectWorktrees>(`/api/projects/${projectId}/worktrees`),
+  /** Remove a worktree Mercury made (folder and local branch), by folder, or by branch when it has no folder. */
+  removeWorktree: (projectId: number, target: { path: string | null; branch: string | null }) =>
+    post<ProjectWorktrees>(`/api/projects/${projectId}/worktrees/remove`, target),
+  /** `git worktree prune`: forget worktrees whose folders were deleted. */
+  pruneWorktrees: (projectId: number) => post<ProjectWorktrees>(`/api/projects/${projectId}/worktrees/prune`),
   /** Whether each file these runs' file tools touched still exists, keyed by the path the agent used. */
   editedFiles: (runIds: number[]) =>
     get<Record<string, boolean>>(`/api/edited-files?${new URLSearchParams(runIds.map((id) => ["run_id", String(id)]))}`),
@@ -187,6 +218,8 @@ export const api = {
       /** Absent: the project's default, else the app's (the same goes for the model). */
       permission_mode?: PermissionMode | null;
       model?: AgentModel | null;
+      /** Absent: the project's default. Worktree is refused where it isn't available. */
+      workspace?: RunWorkspace | null;
       max_budget_usd?: number | null;
       /** base64 image data (no data: prefix) */
       images?: string[];
@@ -200,10 +233,17 @@ export const api = {
   cancelRun: (id: number) => post<AgentRun>(`/api/runs/${id}/cancel`),
   /** Sessions across all projects that are running, waiting on the user, or finished and unseen. */
   attention: () => get<SessionAttention[]>("/api/sessions/attention"),
+  /** The conversations the user had last, across all projects, running then most recently finished (sidebar Recent). */
+  recentSessions: (limit = 10) => get<SessionAttention[]>(`/api/sessions/recent?limit=${limit}`),
   /** The user has looked at a finished run (ignored for runs still going). */
   markSeen: (id: number) => post<AgentRun>(`/api/runs/${id}/seen`),
   /** Write the plain-language summary of the session ending in this run, if it has none yet. */
   summarizeRun: (id: number) => post<AgentRun>(`/api/runs/${id}/summary`),
+  /** How many of a project's sessions have no summary for agents yet, and how a backfill is going. */
+  summaryBackfill: (projectId: number) => get<SummaryBackfill>(`/api/projects/${projectId}/session-summaries`),
+  /** Write those summaries in the background, one Haiku call per session (spends plan usage). */
+  startSummaryBackfill: (projectId: number) => post<SummaryBackfill>(`/api/projects/${projectId}/session-summaries/backfill`),
+  stopSummaryBackfill: (projectId: number) => post<SummaryBackfill>(`/api/projects/${projectId}/session-summaries/stop`),
   followUp: (id: number, prompt: string, permission_mode?: PermissionMode, images?: string[], model?: AgentModel | null) =>
     post<AgentRun>(`/api/runs/${id}/follow-up`, { prompt, permission_mode, images, model }),
   /** Queue a message for a working run; the agent reads it as soon as it can. 409 once the run is ending. */
