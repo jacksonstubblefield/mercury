@@ -124,7 +124,8 @@ function shellBlock(pre: Element | undefined) {
   return code && shell ? { shell, code: textOf(code) } : null;
 }
 
-export function Markdown({ children }: { children: string }) {
+/** inline: one short line (a rule, a suggestion) that sits in its own text, without paragraph spacing. */
+export function Markdown({ children, inline = false }: { children: string; inline?: boolean }) {
   const links = useContext(TaskLinkContext);
   const docLinks = useContext(DocLinkContext);
   const commands = useContext(CommandContext);
@@ -134,7 +135,7 @@ export function Markdown({ children }: { children: string }) {
     [key, !!links, !!docLinks], // eslint-disable-line react-hooks/exhaustive-deps
   );
   return (
-    <div className="markdown">
+    <div className={inline ? "markdown inline" : "markdown"}>
       <ReactMarkdown
         remarkPlugins={plugins}
         components={{

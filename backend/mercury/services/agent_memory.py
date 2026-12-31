@@ -18,12 +18,13 @@ from claude_agent_sdk import HookMatcher
 from sqlmodel import Session, func, select
 
 from ..db import get_engine
-from ..models import Doc, DocKind, DocStatus
-from . import doc_collections, refs
+from ..models import Doc, DocKind, DocStatus, RuleLearning
+from . import doc_collections, preferences, refs
+from . import rules as rule_items
 from .memory_import import claude_projects_dir
 from .mercury_tools import SERVER_NAME
 
-MAX_RULES_CHARS = 12_000
+MAX_RULES_DOCS_CHARS = 12_000  # rules docs; rule items have their own budget (services/rules.py)
 MAX_PINNED = 12
 PINNED_SUMMARY_CHARS = 300
 MAP_SUMMARY_CHARS = 250
@@ -48,12 +49,54 @@ DENY_REASON = (
 
 # --------------------------------------------------------------------------- instructions
 
+# How runs record the user's rules: as rule items (services/rules.py), not rules docs.
+_LEVEL_GUIDE = (
+    "Pick the level from how they said it: always for \"always\" / \"never\" or a correction after something went "
+    "wrong, usually for how they want things done, leaning for likes (\"I like it when...\"). Don't raise a "
+    "rule's level on your own."
+)
+# Asking a little (MER-74): offer to remember an answer that will matter again, at most once per run.
+_OFFER = (
+    "When the user answers a question of yours about a choice that will clearly come up again in later work "
+    "(whether to commit, how much to check in, a tool or style to use) and no rule covers it, offer to remember "
+    "it with {t}offer_rule and carry on; it's saved only if they say yes. At most once per run, never for "
+    "one-off choices about the task at hand."
+)
+_RECORD = (
+    "When the user corrects how you work or states how they want work done, record it as a rule with "
+    "{t}add_rule: one short rule per item, with a short why. " + _LEVEL_GUIDE + " Scope: this project, or "
+    "everywhere when it's about how the user works in general rather than this project. Check list_rules first "
+    "and change an existing rule with update_rule rather than adding a near-duplicate. Rules are given to every "
+    "run; put longer background in a doc. Rules docs (kind \"rules\") from before still apply."
+)
+_RECORD_SCRATCH = (
+    "When the user states a lasting preference, record it as a rule with {t}add_rule (scope project: scratch "
+    "sessions only; everywhere: all their projects). " + _LEVEL_GUIDE
+)
+# Rule learning off (MER-75): rules are still kept when the user asks, but agents don't collect them on their own.
+_RECORD_OFF = (
+    "The user turned off rule learning: don't record rules on your own. Only when they ask you to remember "
+    "something, record it as a rule with {t}add_rule (one short rule, a short why; scope project, or everywhere "
+    "when it's about how they work in general). " + _LEVEL_GUIDE
+)
+
+
+def record_rules(t: str, *, scratch: bool = False, learning: RuleLearning | None = None) -> str:
+    """How the run records the user's rules, as far as the user's rule_learning setting allows (MER-75)."""
+    learning = learning or preferences.rule_learning()
+    if learning == RuleLearning.off:
+        text = _RECORD_OFF
+    else:
+        text = _RECORD_SCRATCH if scratch else _RECORD
+        if learning == RuleLearning.ask:
+            text += (" " if scratch else "\n- ") + _OFFER
+    return ("" if scratch else "- ") + text.format(t=t)
+
 
 def docs_instructions(project_id: int) -> str:
     with Session(get_engine()) as s:
         active = (Doc.project_id == project_id) & (Doc.status.not_in([DocStatus.archived, DocStatus.superseded]))
         total = s.exec(select(func.count()).select_from(Doc).where(Doc.project_id == project_id)).one()
-        rules = s.exec(select(Doc).where(active, Doc.kind == DocKind.rules).order_by(Doc.created_at)).all()
         pinned = s.exec(
             select(Doc).where(active, Doc.kind == DocKind.doc, Doc.pinned).order_by(Doc.updated_at.desc()).limit(MAX_PINNED)
         ).all()
@@ -82,14 +125,14 @@ def docs_instructions(project_id: int) -> str:
         "- File every doc in the collection it belongs to. When several docs share a topic and no collection "
         "fits, create one (with a description of what belongs in it) and move them in; don't make a collection "
         "for a single doc. Keep the structure shallow and topical.",
-        "- When the user corrects how you work or states how they want work done on this project, record it in a "
-        'doc with kind "rules": rules docs are given to every run.',
+        record_rules(t),
         "- Write absolute dates (YYYY-MM-DD), not relative ones like \"yesterday\".",
         "- Claude Code's own memory folder (~/.claude/projects/<repo>/memory) belongs to the user's sessions "
         "outside Mercury. You may read it, but never write to it; Mercury docs are your memory here.",
     ]
+    rules = rules_instructions(project_id)
     if rules:
-        parts.append(_rules_section(list(rules), key))
+        parts.append(rules)
     if pinned:
         lines = []
         for d in pinned:
@@ -128,8 +171,8 @@ def scratch_docs_instructions(project_id: int) -> str:
         f"Scratch has {total} doc(s) in Mercury (tools: {t}search_docs, browse_docs, read_doc, create_doc, "
         "update_doc and others). Scratch sessions are usually unrelated, so there's no running memory to keep: "
         "search the docs when the request refers to earlier work or notes, and create or change docs only when "
-        "the user asks, including when they state a lasting preference for scratch sessions (a doc with kind "
-        '"rules", which every scratch session is given).',
+        "the user asks.",
+        record_rules(t, scratch=True),
         "Claude Code's own memory folder (~/.claude/projects/<repo>/memory) is read-only inside Mercury.",
     ]
     rules = rules_instructions(project_id)
@@ -138,12 +181,12 @@ def scratch_docs_instructions(project_id: int) -> str:
     return "\n".join(parts)
 
 
-def _rules_section(rules: list[Doc], key: str | None) -> str:
+def _rules_docs_section(rules: list[Doc], key: str | None) -> str:
     t = f"mcp__{SERVER_NAME}__"
     text, used = [], 0
     for d in rules:
         block = f"### {d.title} ({refs.doc_ref(key, d.number)})\n{d.body.strip()}"
-        if used + len(block) > MAX_RULES_CHARS:
+        if used + len(block) > MAX_RULES_DOCS_CHARS:
             text.append(f"[More rules docs, cut for length: read them with {t}list_docs kind=rules.]")
             break
         text.append(block)
@@ -151,10 +194,25 @@ def _rules_section(rules: list[Doc], key: str | None) -> str:
     return "\n## Working rules for this project (from rules docs; follow them)\n" + "\n\n".join(text)
 
 
-def rules_instructions(project_id: int) -> str:
-    """Just the project's rules docs, for runs that don't get the full docs instructions."""
+def rules_instructions(project_id: int, tools: bool = True) -> str:
+    """The rules every run in the project gets: rule items (the project's and the app-wide ones), then the
+    project's rules docs. tools: whether the run has the rule tools (organizer runs don't)."""
     with Session(get_engine()) as s:
-        rules = s.exec(
+        items = rule_items.for_project(s, project_id)
+        docs = rules_docs(s, project_id)
+        key = refs.project_key(s, project_id)
+    parts = []
+    if items:
+        parts.append(rule_items.render(items, tools=f"mcp__{SERVER_NAME}__" if tools else None))
+    if docs:
+        parts.append(_rules_docs_section(docs, key))
+    return "\n".join(parts)
+
+
+def rules_docs(s: Session, project_id: int) -> list[Doc]:
+    """The project's rules docs that runs get, oldest first."""
+    return list(
+        s.exec(
             select(Doc)
             .where(
                 Doc.project_id == project_id,
@@ -163,8 +221,13 @@ def rules_instructions(project_id: int) -> str:
             )
             .order_by(Doc.created_at)
         ).all()
-        key = refs.project_key(s, project_id)
-    return _rules_section(list(rules), key) if rules else ""
+    )
+
+
+def rules_docs_length(s: Session, project_id: int) -> tuple[int, int]:
+    """How many rules docs the project's runs get, and the length of their section in the instructions."""
+    docs = rules_docs(s, project_id)
+    return len(docs), (len(_rules_docs_section(docs, refs.project_key(s, project_id))) if docs else 0)
 
 
 # --------------------------------------------------------------------------- memory guard

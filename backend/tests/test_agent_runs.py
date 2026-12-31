@@ -274,7 +274,11 @@ def test_runs_get_mercury_task_tools(make_client, tmp_path):
         "mcp__mercury__get_appearance",
         "mcp__mercury__search_sessions",
         "mcp__mercury__read_session",
-    }  # delete_doc, update_settings and the appearance changes are left to the approval rules
+        "mcp__mercury__list_rules",
+        "mcp__mercury__add_rule",
+        "mcp__mercury__update_rule",
+        "mcp__mercury__offer_rule",
+    }  # delete_doc, delete_rule, update_settings and the appearance changes are left to the approval rules
     assert "mcp__mercury__get_settings" in opts.system_prompt["append"]
     assert "get_appearance" in opts.system_prompt["append"]
     assert "mcp__mercury__list_tasks" in opts.system_prompt["append"]

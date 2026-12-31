@@ -138,7 +138,7 @@ def system_prompt(project: Project, purpose: RunPurpose) -> str:
     if project.description:
         lines.append(f"Project description: {project.description}")
     if project.id is not None:
-        rules = rules_instructions(project.id)
+        rules = rules_instructions(project.id, tools=False)
         if rules:
             lines.append(rules)
     return "\n".join(lines)

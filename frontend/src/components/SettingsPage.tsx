@@ -1,10 +1,11 @@
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api } from "../api";
 import { useLoader, usePolling } from "../hooks";
 import { MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, modelInfo } from "../agentModels";
 import { ClaudeSignIn } from "./ClaudeSignIn";
-import type { AgentModel, AgentSettingsAccess, PermissionMode, Preferences, SessionOpenScroll } from "../types";
+import { RememberedPanel } from "./Remembered";
+import type { AgentModel, AgentSettingsAccess, PermissionMode, Preferences, RuleLearning, SessionOpenScroll } from "../types";
 
 // Agents can change settings too (get_settings / update_settings), so keep the page current.
 const POLL_MS = 5000;
@@ -17,6 +18,24 @@ const ACCESS: { value: AgentSettingsAccess; label: string; hint: string }[] = [
   },
   { value: "read", label: "Read only", hint: "Agents can see the settings but not change them." },
   { value: "off", label: "No access", hint: "Agents can't see or change the settings." },
+];
+
+const LEARNING: { value: RuleLearning; label: string; hint: string }[] = [
+  {
+    value: "ask",
+    label: "Learn and ask (default)",
+    hint: "Mercury suggests things to remember after sessions, asks a few questions when you make a project, and agents can offer to remember your answers.",
+  },
+  {
+    value: "quiet",
+    label: "Learn quietly",
+    hint: "Suggestions wait on the project's Overview for when you want them. Nothing asks you.",
+  },
+  {
+    value: "off",
+    label: "Off",
+    hint: "No suggestions or questions. Agents only remember something when you tell them to.",
+  },
 ];
 
 const OPEN_SCROLL: { value: SessionOpenScroll; label: string; hint: string }[] = [
@@ -44,7 +63,17 @@ function archiveLabel(days: number): string {
 type SaveStatus ="idle" | "saving" | "saved" | "error";
 
 /** App-wide settings. Theme settings live on the Appearance page. */
-export function SettingsPage() {
+export function SettingsPage({
+  onOpenRun,
+  rememberedFocus,
+  onOpenDoc,
+}: {
+  onOpenRun: (projectId: number, runId: number) => void;
+  /** Opened from a project's Overview: scroll to "What Mercury remembers", showing that project. */
+  rememberedFocus?: { projectId: number | null; nonce: number } | null;
+  /** Show a doc in its project's Docs tab. */
+  onOpenDoc: (projectId: number, docId: number) => void;
+}) {
   const prefs = useLoader(() => api.preferences(), []);
   const [status, setStatus] = useState<SaveStatus>("idle");
   const [error, setError] = useState<string | null>(null);
@@ -70,6 +99,13 @@ export function SettingsPage() {
   }
 
   const p = prefs.data;
+
+  // Opened from a project's Overview: bring "What Mercury remembers" into view once the page has loaded.
+  const rememberedRef = useRef<HTMLDivElement>(null);
+  const loaded = !!p;
+  useEffect(() => {
+    if (rememberedFocus && loaded) rememberedRef.current?.scrollIntoView({ block: "start" });
+  }, [rememberedFocus, loaded]);
   return (
     <>
       <header className="project-header" style={{ paddingBottom: 16 }}>
@@ -168,6 +204,30 @@ export function SettingsPage() {
                   </span>
                 </span>
               </label>
+            </div>
+
+            <div className="card" ref={rememberedRef}>
+              <h3>What Mercury remembers</h3>
+              <div className="settings-choices" role="radiogroup" aria-label="Learning what you like">
+                {LEARNING.map((o) => (
+                  <label key={o.value} className={`settings-choice ${p.rule_learning === o.value ? "active" : ""}`}>
+                    <input
+                      type="radio"
+                      name="rule-learning"
+                      checked={p.rule_learning === o.value}
+                      onChange={() => void change({ rule_learning: o.value })}
+                    />
+                    <span>
+                      <b>{o.label}</b>
+                      <span className="faint">{o.hint}</span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+              <p className="faint settings-hint" style={{ marginBottom: 16 }}>
+                What Mercury already remembers keeps applying either way. Only you can change this.
+              </p>
+              <RememberedPanel onOpenRun={onOpenRun} focus={rememberedFocus} onOpenDoc={onOpenDoc} />
             </div>
 
             <div className="card">

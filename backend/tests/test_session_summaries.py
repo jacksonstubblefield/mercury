@@ -53,7 +53,8 @@ class FakeSummaryClient:
 
 def _factory(opts):
     """Agent runs get the scripted agent; the summary call gets the fake summarizer."""
-    if opts.system_prompt == session_summaries.SYSTEM_PROMPT:
+    prompt = opts.system_prompt
+    if isinstance(prompt, str) and prompt.startswith(session_summaries.SYSTEM_PROMPT):  # with rule suggestions or not
         return FakeSummaryClient(opts)
     return FakeClient(opts)
 

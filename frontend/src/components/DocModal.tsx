@@ -55,7 +55,7 @@ export function DocLinksProvider({
   );
 }
 
-function DocModal({
+export function DocModal({
   docId,
   projectKey,
   docs,

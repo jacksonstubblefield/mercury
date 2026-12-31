@@ -52,6 +52,7 @@ from ..models import (
     PermissionMode,
     Project,
     ProjectKind,
+    RuleLearning,
     RunPurpose,
     RunStatus,
     RunWorkspace,
@@ -61,11 +62,12 @@ from ..models import (
     utcnow,
 )
 from . import attachments, browser_tools, claude_usage, move_out, organizer, personal, preferences, refs, scratch, session_summaries
+from . import rule_suggestions
 from . import workspaces
 from .gitinfo import GitError
 from .skills import SkillCatalog
 from .agent_memory import docs_instructions, memory_hooks, scratch_docs_instructions
-from .mercury_tools import MOVE_OUT_TOOLS, ORGANIZER_TASK_TOOLS, SESSION_TOOLS, SETTINGS_TOOLS, MoveOutRun
+from .mercury_tools import MOVE_OUT_TOOLS, ORGANIZER_TASK_TOOLS, RULE_TOOLS, SESSION_TOOLS, SETTINGS_TOOLS, MoveOutRun
 from .mercury_tools import PREAPPROVED_TOOL_NAMES as MERCURY_TOOLS
 from .mercury_tools import SERVER_NAME as MERCURY_SERVER
 from .mercury_tools import build_mercury_server, precheck
@@ -763,15 +765,28 @@ class RunManager:
             if failed_at is not None and time.monotonic() - failed_at < SUMMARY_RETRY_SECONDS:
                 raise RuntimeError("Writing this session's summary failed a moment ago; try again later.")
             task = s.get(Task, run.task_id) if run.task_id is not None else None
-            prompt = session_summaries.build_prompt(task, session_summaries.session_runs(s, run))
+            chain = session_summaries.session_runs(s, run)
+            # The same call notices rules for the user to accept (MER-73); not for the backfill of old sessions,
+            # whose lessons are stale and would bury the card, nor when the user turned rule learning off (MER-75).
+            suggest = not agent_entry and preferences.rule_learning() != RuleLearning.off
+            known = rule_suggestions.known_section(s, run.project_id) if suggest else ""
+            prompt = session_summaries.build_prompt(task, chain, session_summaries.run_signals(s, chain), known)
         try:
-            summary, agent_summary = await session_summaries.generate(prompt, self.client_factory)
+            summary, agent_summary, rule_lines = await session_summaries.generate(prompt, self.client_factory, rules=suggest)
         except Exception:
             self._summary_failed[run_id] = time.monotonic()
             raise
         self._summary_failed.pop(run_id, None)
         summary = card or summary  # a card line the user has already seen stays as it was
         self._update_run(run_id, summary=summary, agent_summary=agent_summary)  # "" marks it as written
+        if rule_lines:
+            try:
+                with Session(get_engine()) as s:
+                    run = s.get(AgentRun, run_id)
+                    if run is not None:
+                        rule_suggestions.record(s, run.project_id, session_summaries.session_runs(s, run), rule_lines)
+            except Exception:  # the summary is what was asked for; a suggestion lost is no harm
+                log.warning("couldn't record the rules noticed in run %s", run_id, exc_info=True)
         return summary
 
     def _summarize_later(self, run_id: int) -> None:
@@ -891,7 +906,7 @@ class RunManager:
         organize_board = run.purpose == RunPurpose.organize_board
         mercury_tools = MERCURY_TOOLS if organize_board else MERCURY_TOOLS - ORGANIZER_TASK_TOOLS
         if run.purpose != RunPurpose.work:
-            mercury_tools -= SETTINGS_TOOLS | SESSION_TOOLS  # organizers tidy the board or docs, nothing else
+            mercury_tools -= SETTINGS_TOOLS | SESSION_TOOLS | RULE_TOOLS  # organizers tidy the board or docs, nothing else
         move_out_run = None
         if project.scratch and run.purpose == RunPurpose.work:
             move_out_run = MoveOutRun(run.id, lambda target_id: self._move_later.__setitem__(run.id, target_id))
@@ -904,6 +919,7 @@ class RunManager:
                 settings=run.purpose == RunPurpose.work,
                 move_out_run=move_out_run,
                 sessions=run.purpose == RunPurpose.work,
+                rules=run.purpose == RunPurpose.work,
                 run_id=run.id,
             )
         }

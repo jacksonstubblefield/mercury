@@ -10,7 +10,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__, config
 from .db import init_db
-from .routers import agents, appearance, claude_auth, commands, docs, github, preferences, projects, source_control, tasks, usage, worktrees
+from .routers import agents, appearance, claude_auth, commands, docs, github, preferences, projects, rules, source_control, tasks, usage, worktrees
 from .security import LocalOnlyMiddleware
 from .services import claude_auth as claude_auth_service
 from .services import commands as commands_service
@@ -58,7 +58,7 @@ def create_app(run_manager: RunManager | None = None) -> FastAPI:
             "git_installed": shutil.which("git") is not None,
         }
 
-    for module in (projects, tasks, docs, github, source_control, agents, usage, claude_auth, appearance, preferences, commands, worktrees):
+    for module in (projects, tasks, docs, rules, github, source_control, agents, usage, claude_auth, appearance, preferences, commands, worktrees):
         app.include_router(module.router)
     app.include_router(worktrees.project_router)
 

@@ -4,8 +4,9 @@ import { MODES, modeInfo } from "../permissions";
 import { AGENT_MODELS, modelInfo } from "../agentModels";
 import { PROJECT_KEY_RE } from "../refs";
 import { WORKSPACES, useWorktreeSupport, workspaceInfo } from "../workspaces";
+import { SetupQuestions } from "./SetupQuestions";
 import { SummaryBackfillSection } from "./SummaryBackfillSection";
-import type { AgentModel, PermissionMode, Preferences, Project, ProjectKind, ProjectStatus, RunWorkspace } from "../types";
+import type { AgentModel, PermissionMode, Preferences, Project, ProjectKind, ProjectStatus, RunWorkspace, SetupQuestion } from "../types";
 
 const COLORS = ["#7c8cff", "#4fd18b", "#f0b44c", "#ff6b6b", "#4cc9f0", "#c77dff", "#ff9f68", "#9aa1b2"];
 
@@ -41,6 +42,8 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
   const appModel = appPrefs?.default_model;
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  // A new project, once created: a few optional questions before the modal closes (MER-74).
+  const [setup, setSetup] = useState<{ project: Project; questions: SetupQuestion[] } | null>(null);
 
   useEffect(() => {
     let live = true;
@@ -97,6 +100,13 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
     };
     try {
       const saved = project ? await api.updateProject(project.id, body) : await api.createProject(body);
+      if (!project) {
+        const questions = await api.setupQuestions(saved.id).catch(() => []);
+        if (questions.length) {
+          setSaving(false);
+          return setSetup({ project: saved, questions });
+        }
+      }
       onSaved(saved);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
@@ -126,6 +136,17 @@ export function ProjectForm({ project, onClose, onSaved, onDeleted }: Props) {
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
+  }
+
+  if (setup) {
+    // The project exists now: every way out of here (Skip, Save) opens it. A stray click outside doesn't close it.
+    return (
+      <div className="modal-backdrop">
+        <div className="modal">
+          <SetupQuestions project={setup.project} questions={setup.questions} onDone={() => onSaved(setup.project)} />
+        </div>
+      </div>
+    );
   }
 
   return (

@@ -369,6 +369,8 @@ label { display: block; color: var(--text-dim); font-size: 12px; margin: 10px 0 
 .task-title { font-size: 16px; font-weight: 600; }
 
 .markdown { line-height: 1.6; }
+.markdown.inline { line-height: inherit; }
+.markdown.inline p { margin: 0; }
 .markdown h1, .markdown h2, .markdown h3 { margin: 1em 0 0.4em; }
 .markdown pre { background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: var(--radius-sm); }
 .markdown code { background: var(--bg); padding: 1px 4px; border-radius: 3px; }
@@ -863,3 +865,75 @@ table.diff .sign { display: inline-block; width: 1.2em; color: var(--text-faint)
 .change-summary-head { display: flex; align-items: center; gap: 6px; font-size: 12px; }
 .change-summary p { margin: 4px 0 8px; }
 .change-summary .markdown ul { margin: 4px 0 8px; padding-left: 20px; }
+
+/* "What Mercury remembers" (Remembered.tsx): the user's rules, in Settings */
+.rules-filter { gap: 8px; align-items: center; margin-bottom: 10px; font-size: 13px; }
+.rules-filter label { margin: 0; }
+.rules-intro { font-size: 13px; margin: 0 0 12px; }
+.rules-add { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; padding: 12px; }
+.settings .rules-add { background: var(--bg-elev-2); }
+.rules-size { font-size: 12px; margin: 0 0 8px; }
+.rules-notice { border-radius: var(--radius-sm); padding: 8px 12px; font-size: 13px; margin: 0 0 12px; border: 1px solid; }
+.rules-notice.long { background: var(--warn-bg); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
+.rules-notice.cut { background: var(--limit-bg); border-color: color-mix(in srgb, var(--limit) 40%, transparent); }
+.rules-notice .faint { font-size: 12px; margin-top: 4px; }
+.rules-empty { font-size: 13px; padding: 12px 0; }
+.rules-level { margin-top: 16px; }
+.rules-level h4 { margin: 0; font-size: 13px; display: flex; gap: 6px; align-items: center; }
+.rules-level-hint { font-size: 12px; margin: 2px 0 6px; }
+.rules-list { list-style: none; margin: 0; padding: 0; }
+.rule-item { display: flex; gap: 12px; align-items: flex-start; padding: 8px 0; border-bottom: 1px solid var(--border); }
+.rule-item:last-child { border-bottom: 0; }
+.rule-item.editing form { flex: 1; display: flex; flex-direction: column; gap: 6px; }
+.rule-body { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.rule-why { font-size: 12px; margin-top: 2px; }
+.rule-meta { font-size: 12px; margin-top: 4px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.rule-meta .link-btn { font-size: 12px; text-align: left; }
+.rule-actions { display: flex; gap: 4px; align-items: center; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; max-width: 50%; }
+.rule-actions .btn.ghost { color: var(--text-dim); }
+.rule-actions .btn.ghost.danger { color: var(--err); }
+.rules-docs { margin-top: 20px; font-size: 13px; border-top: 1px solid var(--border); padding-top: 12px; }
+
+/* "Mercury noticed…" (RuleSuggestions.tsx, MER-73): suggested rules on the Overview and in Settings */
+.grid-full { grid-column: 1 / -1; }
+.grid-full:empty { display: none; }
+.noticed { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); margin-bottom: 12px; }
+.grid-2 .noticed { margin-bottom: 0; }
+.settings .noticed { background: var(--bg-elev-2); }
+.noticed h3 { display: flex; gap: 6px; align-items: center; }
+.noticed-intro { font-size: 12px; margin: -4px 0 8px; }
+.noticed-list { list-style: none; margin: 0; padding: 0; }
+.noticed-item { padding: 10px 0; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.noticed-lead { font-size: 12px; margin-bottom: 4px; }
+.noticed-old { font-style: italic; }
+.noticed-edit { display: flex; flex-direction: column; gap: 6px; }
+.noticed-main { display: flex; gap: 12px; align-items: flex-start; }
+.noticed-text { flex: 1; min-width: 0; }
+.noticed-buttons { display: flex; gap: 4px; align-items: center; flex-shrink: 0; }
+.noticed-buttons .btn.ghost { color: var(--text-dim); }
+.noticed-more { margin-top: 8px; padding: 8px 10px; border-radius: var(--radius-sm); background: var(--bg); }
+.noticed-foot { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin-top: 6px; }
+.noticed-edit + .noticed-foot { margin-top: 8px; }
+.noticed-more > .noticed-foot:first-child { margin-top: 0; }
+.noticed-foot .rule-meta { margin-top: 0; }
+.noticed-all { font-size: 12px; margin-top: 8px; }
+
+/* "Mercury will remember" in a session (Remembered.tsx): an agent's add_rule / update_rule call */
+.ev-remembered { border: 1px solid var(--border); border-left: 3px solid var(--accent); border-radius: var(--radius-sm); background: var(--bg); padding: 8px 10px; display: flex; flex-direction: column; gap: 4px; overflow-wrap: anywhere; }
+.ev-remembered.gone { border-left-color: var(--border); }
+.ev-remembered-head { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; font-size: 12.5px; color: var(--text-dim); }
+.ev-remembered-actions { gap: 6px; align-items: center; font-size: 12px; margin-top: 2px; }
+.ev-remembered-actions .btn.ghost { color: var(--text-dim); }
+.ev-remembered-edit { display: flex; flex-direction: column; gap: 6px; }
+.ev-remembered .error-text { margin: 0; }
+/* Project setup questions (SetupQuestions.tsx) and an agent's "Remember this?" (RememberOffer). */
+.setup-intro { margin: 0 0 4px; font-size: 13px; }
+.setup-q label { color: var(--text); font-size: 13px; }
+.setup-choices { padding: 0; gap: 6px; }
+.setup-choices button { border: 1px solid var(--border); }
+.setup-choices button.active { border-color: var(--accent); }
+.setup-rule { margin: 4px 0 0; font-size: 12px; }
+.setup-everywhere { display: flex; gap: 8px; align-items: center; margin-top: 16px; font-size: 12.5px; }
+.setup-everywhere input { width: auto; margin: 0; accent-color: var(--accent); }
+.ev-remembered.offer { border-left-style: dashed; }
+.ev-remembered-actions select.small { width: auto; }

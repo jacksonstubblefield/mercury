@@ -13,6 +13,11 @@ the run's project, so an agent can't touch other projects:
 - Settings (Mercury's app-wide settings, in work runs only): get_settings is always
   allowed; update_settings goes through the approval rules like delete_doc. Both
   also respect the user's Settings > Agent access (services/preferences.py).
+- Rules (in work runs only, services/rules.py): list_rules, add_rule and update_rule are always allowed, so
+  agents can record the user's corrections as they happen; delete_rule goes through the approval rules. They
+  see and change this project's rules and the app-wide ones, never another project's. offer_rule (always
+  allowed, once per run) shows the user "Remember this?" for an answer to a choice that will come up again; it
+  saves a suggestion (services/rule_suggestions.py), not a rule.
 - Past sessions (in work runs only, services/session_index.py): search_sessions finds earlier
   conversations by their summaries, and read_session shows a small part of one. Both are read-only
   and always allowed. Scratch's runs read more at once, for moving conversations out.
@@ -44,6 +49,11 @@ from ..models import (
     DocOrigin,
     DocStatus,
     Project,
+    Rule,
+    RuleLearning,
+    RuleLevel,
+    RuleSuggestion,
+    SuggestionStatus,
     Task,
     TaskPriority,
     TaskStatus,
@@ -51,6 +61,8 @@ from ..models import (
 )
 from . import appearance as appearance_store
 from . import attachments, doc_collections, doc_store, move_out, preferences, refs, session_index, task_tree, themes
+from . import rule_suggestions
+from . import rules as rule_store
 
 SERVER_NAME = "mercury"
 TASK_TOOL_NAMES = ("list_tasks", "create_task", "update_task", "view_task_images")
@@ -73,11 +85,13 @@ APPEARANCE_CHANGE_TOOL_NAMES = ("create_theme", "update_theme", "delete_theme", 
 SETTINGS_TOOL_NAMES = ("get_settings", "update_settings", "get_appearance", *APPEARANCE_CHANGE_TOOL_NAMES)
 # Only in work runs.
 SESSION_TOOL_NAMES = ("search_sessions", "read_session")
+# Only in work runs.
+RULE_TOOL_NAMES = ("list_rules", "add_rule", "update_rule", "delete_rule", "offer_rule")
 MOVE_OUT_CHANGE_TOOL_NAMES = ("create_project", "move_to_project")
 # Only in Scratch's work runs.
 MOVE_OUT_TOOL_NAMES = ("list_projects", "list_sessions", *MOVE_OUT_CHANGE_TOOL_NAMES)
 # Tools that go through Mercury's normal approval rules instead of always being allowed.
-ASK_TOOL_NAMES = ("delete_doc", "update_settings", *APPEARANCE_CHANGE_TOOL_NAMES, *MOVE_OUT_CHANGE_TOOL_NAMES)
+ASK_TOOL_NAMES = ("delete_doc", "delete_rule", "update_settings", *APPEARANCE_CHANGE_TOOL_NAMES, *MOVE_OUT_CHANGE_TOOL_NAMES)
 
 
 def qualified(name: str) -> str:
@@ -92,12 +106,14 @@ QUALIFIED_TOOL_NAMES = frozenset(
     + DOC_TOOL_NAMES
     + SETTINGS_TOOL_NAMES
     + SESSION_TOOL_NAMES
+    + RULE_TOOL_NAMES
     + MOVE_OUT_TOOL_NAMES
 )
 PREAPPROVED_TOOL_NAMES = QUALIFIED_TOOL_NAMES - {qualified(n) for n in ASK_TOOL_NAMES}
 ORGANIZER_TASK_TOOLS = frozenset(qualified(n) for n in ORGANIZER_TASK_TOOL_NAMES)
 SETTINGS_TOOLS = frozenset(qualified(n) for n in SETTINGS_TOOL_NAMES)
 SESSION_TOOLS = frozenset(qualified(n) for n in SESSION_TOOL_NAMES)
+RULE_TOOLS = frozenset(qualified(n) for n in RULE_TOOL_NAMES)
 MOVE_OUT_TOOLS = frozenset(qualified(n) for n in MOVE_OUT_TOOL_NAMES)
 
 MAX_LISTED_DESCRIPTION = 400
@@ -857,7 +873,7 @@ def build_doc_tools(project_id: int) -> list[SdkMcpTool[Any]]:
                     "description": "Required when the body isn't empty. 2-4 sentences for other agents deciding "
                     "whether to read it: what it covers, key decisions/facts with names and values, what's open.",
                 },
-                "kind": {"type": "string", "enum": _DOC_KINDS, "description": "\"rules\" docs go into every run's instructions. Default doc."},
+                "kind": {"type": "string", "enum": _DOC_KINDS, "description": "\"rules\" docs go into every run's instructions. Default doc. Record the user's rules with add_rule instead."},
                 "status": {"type": "string", "enum": _DOC_STATUSES, "description": "Default current."},
                 "pinned": {"type": "boolean"},
                 "collection_id": {"type": "integer", "description": "The collection to file it in (see browse_docs)."},
@@ -1008,6 +1024,218 @@ def build_doc_tools(project_id: int) -> list[SdkMcpTool[Any]]:
         update_collection,
         delete_collection,
     ]
+
+
+# --------------------------------------------------------------------------- rules
+
+
+_RULE_ID = {"type": ["string", "integer"], "description": "The rule's id, e.g. 12 (shown as \"rule 12\")."}
+_LEVELS = [level.value for level in RuleLevel]
+_SCOPES = ["project", "everywhere"]
+
+
+def _rule_dict(rule: Rule) -> dict[str, Any]:
+    return {
+        "id": rule.id,
+        "level": rule.level.value,
+        "scope": "everywhere" if rule.project_id is None else "project",
+        "text": rule.text,
+        **({"why": rule.why} if rule.why else {}),
+        **({"session": rule.source_run_id} if rule.source_run_id else {}),
+        "updated": rule.updated_at.date().isoformat(),
+    }
+
+
+def build_rule_tools(project_id: int, run_id: int | None = None) -> list[SdkMcpTool[Any]]:
+    """The user's rules for this project and every project (services/rules.py). run_id: the run that records them."""
+
+    def scope_arg(value: Any) -> int | None:
+        if value not in (None, *_SCOPES):
+            raise rule_store.RuleError(f"scope must be one of: {', '.join(_SCOPES)}.")
+        return None if value == "everywhere" else project_id
+
+    def missing(rule_id: Any) -> dict[str, Any]:
+        return _error(f"Rule {rule_id} isn't one of this project's rules or the app-wide ones. Use list_rules.")
+
+    level_help = (
+        "always: follow every time, stop and ask if you can't (for \"always\" / \"never\", or a correction after "
+        "something went wrong). usually: the default, departed from only with a reason (how the user wants things "
+        "done). leaning: a tie-breaker (likes, \"I like it when...\")."
+    )
+    scope_help = (
+        "project: this project only (in Scratch, scratch sessions only). everywhere: all the user's projects, for "
+        "how they work in general. Default project."
+    )
+
+    @tool(
+        "list_rules",
+        "List the user's rules that apply here: this project's and the app-wide ones (scope everywhere), with "
+        "their ids, levels and whys. Your instructions already include them, though long ones can be cut; use this "
+        "to see them all, or before adding a rule, to change an existing one instead of adding a near-duplicate.",
+        {
+            "type": "object",
+            "properties": {
+                "level": {"type": "string", "enum": _LEVELS},
+                "scope": {"type": "string", "enum": _SCOPES},
+            },
+        },
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def list_rules(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            found = [_rule_dict(r) for r in rule_store.for_project(s, project_id)]
+        found = [r for r in found if args.get("level") in (None, r["level"]) and args.get("scope") in (None, r["scope"])]
+        return _ok({"rules": found} if found else {"rules": [], "note": "No rules yet. Record them with add_rule."})
+
+    @tool(
+        "add_rule",
+        "Record one of the user's rules: a correction to how you work, or how they want work done. Rules go into "
+        "every run's instructions, grouped by level. One short rule per call, written as an instruction (\"Run "
+        "the tests before finishing\"), with a short why.",
+        {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string", "description": f"The rule, at most {rule_store.MAX_TEXT_CHARS} characters."},
+                "why": {"type": "string", "description": "A short reason, so later runs can judge edge cases."},
+                "level": {"type": "string", "enum": _LEVELS, "description": level_help},
+                "scope": {"type": "string", "enum": _SCOPES, "description": scope_help},
+            },
+            "required": ["text", "level"],
+        },
+    )
+    async def add_rule(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            try:
+                scope = scope_arg(args.get("scope"))
+                same = rule_store.duplicate(s, project_id, str(args.get("text") or ""))
+                if same is not None:
+                    return _error(f"Rule {same.id} already says that. Change it with update_rule if it needs to.")
+                rule = rule_store.create(
+                    s,
+                    args.get("text"),
+                    why=args.get("why") or "",
+                    level=args.get("level"),
+                    project_id=scope,
+                    source_run_id=run_id,
+                )
+            except rule_store.RuleError as e:
+                return _error(str(e))
+            return _ok(_rule_dict(rule))
+
+    @tool(
+        "update_rule",
+        "Change one of the user's rules: reword it, change its why, its level or its scope. Only the fields you "
+        "pass change. Change a level only when the user says so.",
+        {
+            "type": "object",
+            "properties": {
+                "rule_id": _RULE_ID,
+                "text": {"type": "string"},
+                "why": {"type": "string"},
+                "level": {"type": "string", "enum": _LEVELS, "description": level_help},
+                "scope": {"type": "string", "enum": _SCOPES, "description": scope_help},
+            },
+            "required": ["rule_id"],
+        },
+    )
+    async def update_rule(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            rule = rule_store.get(s, project_id, args.get("rule_id"))
+            if rule is None:
+                return missing(args.get("rule_id"))
+            changes = {k: args[k] for k in ("text", "why", "level") if k in args}
+            try:
+                if "scope" in args:
+                    changes["project_id"] = scope_arg(args["scope"])
+                rule = rule_store.update(s, rule, changes)
+            except rule_store.RuleError as e:
+                s.rollback()
+                return _error(str(e))
+            return _ok(_rule_dict(rule))
+
+    @tool(
+        "delete_rule",
+        "Delete one of the user's rules, when they ask you to drop it. Unless the run is in full-auto mode, the "
+        "user approves it.",
+        {"type": "object", "properties": {"rule_id": _RULE_ID}, "required": ["rule_id"]},
+    )
+    async def delete_rule(args: dict[str, Any]) -> dict[str, Any]:
+        with Session(get_engine()) as s:
+            rule = rule_store.get(s, project_id, args.get("rule_id"))
+            if rule is None:
+                return missing(args.get("rule_id"))
+            result = {"deleted": rule.id, "text": rule.text}
+            rule_store.delete(s, rule)
+            return _ok(result)
+
+    @tool(
+        "offer_rule",
+        "Offer to remember the user's answer to a choice that will clearly come up again (whether to commit, how "
+        "much to check in, which tool or style to use), after they've answered your question about it. The user "
+        "sees \"Remember this?\" with the rule, a level and a scope, and Remember / No thanks; nothing is saved "
+        "unless they say yes. Don't wait for it. Once per run at most, and not for one-off choices about this task, "
+        "or when the user asked you to remember it (then use add_rule).",
+        {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": f"Their answer as a rule, written as an instruction, at most "
+                    f"{rule_store.MAX_TEXT_CHARS} characters.",
+                },
+                "why": {"type": "string", "description": "A short reason, e.g. what they said."},
+                "level": {"type": "string", "enum": _LEVELS, "description": level_help + " Default usually."},
+                "scope": {"type": "string", "enum": _SCOPES, "description": scope_help},
+            },
+            "required": ["text"],
+        },
+    )
+    async def offer_rule(args: dict[str, Any]) -> dict[str, Any]:
+        if preferences.rule_learning() != RuleLearning.ask:  # MER-75: the user doesn't want to be asked
+            return _error(
+                "The user turned off being asked what to remember (Settings > What Mercury remembers), so don't "
+                "offer. If they ask you to remember something, use add_rule."
+            )
+        with Session(get_engine()) as s:
+            try:
+                everywhere = scope_arg(args.get("scope")) is None
+                text, why, level = rule_store.clean(args.get("text"), args.get("why"), args.get("level") or RuleLevel.usually)
+            except rule_store.RuleError as e:
+                return _error(str(e))
+            if run_id is not None and s.exec(select(RuleSuggestion).where(RuleSuggestion.source_run_id == run_id)).first():
+                return _error("You've already offered to remember something in this run; once per run, so it doesn't nag.")
+            same = next((r for r in rule_store.for_project(s, project_id) if rule_suggestions.similar(text, r.text)), None)
+            if same is not None:
+                return _error(f"Rule {same.id} already covers that: {same.text}")
+            before = rule_suggestions.matching(s, project_id, text)
+            if before is not None:
+                if before.status != SuggestionStatus.pending:
+                    return _error("The user said no to remembering that before; don't offer it again.")
+                return _error(f"That's already waiting for the user's answer (suggestion {before.id}).")
+            sug = RuleSuggestion(
+                project_id=project_id,
+                text=text,
+                why=why,
+                level=level,
+                everywhere=everywhere,
+                source_run_id=run_id,
+                seen_in=[],
+            )
+            s.add(sug)
+            s.commit()
+            s.refresh(sug)
+            return _ok(
+                {
+                    "suggestion": sug.id,
+                    "text": sug.text,
+                    **({"why": sug.why} if sug.why else {}),
+                    "level": sug.level.value,
+                    "scope": "everywhere" if everywhere else "project",
+                    "note": "Shown to the user as \"Remember this?\". Carry on; it becomes a rule only if they say yes.",
+                }
+            )
+
+    return [list_rules, add_rule, update_rule, delete_rule, offer_rule]
 
 
 # --------------------------------------------------------------------------- settings
@@ -1521,9 +1749,10 @@ def build_mercury_server(
     settings: bool = False,
     move_out_run: MoveOutRun | None = None,
     sessions: bool = False,
+    rules: bool = False,
     run_id: int | None = None,
 ):
-    """settings, sessions: the tools only work runs get. run_id: the run the server is for."""
+    """settings, sessions, rules: the tools only work runs get. run_id: the run the server is for."""
     tools = build_task_tools(project_id) + build_doc_tools(project_id)
     if organize_board:
         tools += build_organizer_task_tools(project_id)
@@ -1531,6 +1760,8 @@ def build_mercury_server(
         tools += build_settings_tools() + build_appearance_tools()
     if sessions:
         tools += build_session_tools(project_id, run_id)
+    if rules:
+        tools += build_rule_tools(project_id, run_id)
     if move_out_run is not None:
         tools += build_move_out_tools(project_id, move_out_run)
     return create_sdk_mcp_server(name=SERVER_NAME, tools=tools)

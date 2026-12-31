@@ -24,6 +24,14 @@ import type {
   Preferences,
   Project,
   ProjectInput,
+  Rule,
+  RuleCreate,
+  RuleLength,
+  RuleSuggestion,
+  RuleSuggestionAccept,
+  RuleUpdate,
+  SetupAnswers,
+  SetupQuestion,
   RunWorkspace,
   ScmActionResult,
   ScmDiff,
@@ -117,6 +125,30 @@ export const api = {
   /** One task to do in `minutes`, skipping the `exclude` ids. null: nothing (left) to pick from. */
   suggestTask: (projectId: number, minutes: number, exclude: number[]) =>
     post<TaskSuggestion | null>(`/api/projects/${projectId}/suggest-task`, { minutes, exclude }),
+
+  /** With a project: the rules its runs get (its own and the app-wide ones). null: the app-wide rules only. */
+  rules: (projectId: number | null) => get<Rule[]>(`/api/rules${projectId != null ? `?project_id=${projectId}` : ""}`),
+  /** Every rule: every project's and the app-wide ones (Settings' "What Mercury remembers"). */
+  allRules: () => get<Rule[]>("/api/rules?all=true"),
+  /** One rule as it is now; 404 once it's deleted. */
+  rule: (id: number) => get<Rule>(`/api/rules/${id}`),
+  rulesLength: (projectId: number | null) =>
+    get<RuleLength>(`/api/rules/length${projectId != null ? `?project_id=${projectId}` : ""}`),
+  createRule: (body: RuleCreate) => post<Rule>("/api/rules", body),
+  updateRule: (id: number, body: RuleUpdate) => patch<Rule>(`/api/rules/${id}`, body),
+  deleteRule: (id: number) => del(`/api/rules/${id}`),
+  /** Rules Mercury noticed: with a project, those noticed in it; null: the ones suggested for all projects. */
+  ruleSuggestions: (projectId: number | null) =>
+    get<RuleSuggestion[]>(`/api/rules/suggestions${projectId != null ? `?project_id=${projectId}` : ""}`),
+  /** Every waiting suggestion, wherever it was noticed (Settings). */
+  allRuleSuggestions: () => get<RuleSuggestion[]>("/api/rules/suggestions?all=true"),
+  acceptRuleSuggestion: (id: number, body: RuleSuggestionAccept) => post<Rule>(`/api/rules/suggestions/${id}/accept`, body),
+  dismissRuleSuggestion: (id: number) => post<void>(`/api/rules/suggestions/${id}/dismiss`, {}),
+  /** One suggestion as it is now, answered or not (an agent's "Remember this?"). */
+  ruleSuggestion: (id: number) => get<RuleSuggestion>(`/api/rules/suggestions/${id}`),
+  /** The optional questions to ask after creating a project; its answers become rules. */
+  setupQuestions: (projectId: number) => get<SetupQuestion[]>(`/api/rules/setup/${projectId}`),
+  answerSetupQuestions: (projectId: number, body: SetupAnswers) => post<Rule[]>(`/api/rules/setup/${projectId}`, body),
 
   docs: (projectId: number) => get<DocListItem[]>(`/api/projects/${projectId}/docs`),
   searchDocs: (projectId: number, q: string, collectionId?: number) =>

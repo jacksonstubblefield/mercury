@@ -3,14 +3,20 @@ import { timeAgo, useLoader } from "../hooks";
 import { TASK_COLUMNS, type Project } from "../types";
 import { runLabel } from "../sessions";
 import { Markdown } from "./Markdown";
+import { NoticedRules } from "./RuleSuggestions";
 
 interface Props {
   project: Project;
   onOpenRun: (id: number) => void;
   onOpenSourceControl: () => void;
+  /** Open a session anywhere (a suggested rule's source; it's always this project's, but the card takes both). */
+  onOpenAnyRun: (projectId: number, runId: number) => void;
+  onSuggestionAnswered?: () => void;
+  /** Settings' "What Mercury remembers", for this project. */
+  onOpenRemembered: () => void;
 }
 
-export function OverviewTab({ project, onOpenRun, onOpenSourceControl }: Props) {
+export function OverviewTab({ project, onOpenRun, onOpenSourceControl, onOpenAnyRun, onSuggestionAnswered, onOpenRemembered }: Props) {
   const tasks = useLoader(() => api.tasks(project.id), [project.id]);
   const runs = useLoader(() => api.runs(project.id), [project.id]);
   const git = useLoader(
@@ -23,6 +29,19 @@ export function OverviewTab({ project, onOpenRun, onOpenSourceControl }: Props) 
 
   return (
     <div className="grid-2">
+      <div className="grid-full">
+        <NoticedRules
+          project={project}
+          onOpenRun={onOpenAnyRun}
+          onAnswered={onSuggestionAnswered}
+          footer={
+            <button className="link-btn noticed-all" onClick={onOpenRemembered}>
+              See everything Mercury remembers
+            </button>
+          }
+        />
+      </div>
+
       <div className="card">
         <h3>About</h3>
         {project.description ? <Markdown>{project.description}</Markdown> : <p className="faint">No description yet. Add one in Settings.</p>}

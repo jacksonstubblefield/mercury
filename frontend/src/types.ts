@@ -119,6 +119,104 @@ export interface DocListItem {
   updated_at: string;
 }
 
+/** How firmly a rule holds: always (stop and ask if it can't be followed), usually (the default), leaning (a tie-breaker). */
+export type RuleLevel = "always" | "usually" | "leaning";
+
+/** One of the user's rules, given to every run in its scope (backend services/rules.py). */
+export interface Rule {
+  id: number;
+  text: string;
+  /** A short reason; "" when none was given. */
+  why: string;
+  level: RuleLevel;
+  /** null: app-wide, every project (Scratch included). */
+  project_id: number | null;
+  /** The run (session) an agent recorded it in. */
+  source_run_id: number | null;
+  /** That session's project and title (its first prompt), for a link to it. */
+  source_project_id: number | null;
+  source_title: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface RuleCreate {
+  text: string;
+  why?: string;
+  level?: RuleLevel;
+  project_id?: number | null;
+}
+
+/** How long the rules a run gets are (GET /api/rules/length), for the Settings' rules list's warning. */
+export interface RuleLength {
+  rules: number;
+  /** Rule items as rendered, before any cut. */
+  chars: number;
+  always_chars: number;
+  /** Usually + leaning rules, which share `budget`. */
+  flex_chars: number;
+  budget: number;
+  /** Rules left out of runs for length, and rules shown without their why. */
+  cut_rules: number;
+  cut_whys: number;
+  /** Rules docs runs get too (from before rule items). */
+  docs: number;
+  docs_chars: number;
+  total_chars: number;
+  /** Past this total, suggest tidying. */
+  long_chars: number;
+  status: "ok" | "long" | "cut";
+}
+
+/** Only the fields given change; project_id null makes the rule app-wide. */
+export type RuleUpdate = Partial<Pick<Rule, "text" | "why" | "level" | "project_id">>;
+
+/**
+ * A rule Mercury noticed in a session, waiting for the user's yes or no (backend services/rule_suggestions.py).
+ * add: a new rule. merge: reword `rule` to take in something new. promote: raise `rule` to `level`.
+ */
+export interface RuleSuggestion {
+  id: number;
+  /** The project it was noticed in. */
+  project_id: number;
+  kind: "add" | "merge" | "promote";
+  /** add, merge: the rule as suggested. promote: the rule's text. */
+  text: string;
+  why: string;
+  /** The suggested level (promote: the level to raise it to). */
+  level: RuleLevel;
+  /** Suggested for all projects rather than this one. */
+  everywhere: boolean;
+  rule_id: number | null;
+  status: "pending" | "accepted" | "dismissed";
+  /** merge, promote: the rule as it is now. add, once accepted: the rule it became. */
+  rule: Rule | null;
+  /** How many sessions it came up in. */
+  sessions: number;
+  source_run_id: number | null;
+  source_project_id: number | null;
+  source_title: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+/** One of the optional questions asked when a project is created (services/setup_questions.py). */
+export interface SetupQuestion {
+  id: string;
+  question: string;
+  choices: { id: string; label: string; /** the rule it becomes */ rule: string }[];
+}
+
+export interface SetupAnswers {
+  /** Question id -> choice id; skipped questions are left out. */
+  answers: Record<string, string | null>;
+  /** Keep them for every project, not just this one. */
+  everywhere?: boolean;
+}
+
+/** What the user changed on the card before accepting; anything left out is taken as suggested. */
+export type RuleSuggestionAccept = Partial<Pick<RuleSuggestion, "text" | "why" | "level" | "everywhere">>;
+
 /** A folder of docs; collections nest at most two levels. */
 export interface DocCollection {
   id: number;
@@ -583,6 +681,9 @@ export type AgentSettingsAccess = "off" | "read" | "change";
 /** Where an agent conversation opens when selected. Mirrors `SessionOpenScroll` in models.py. */
 export type SessionOpenScroll = "top" | "last_message" | "bottom";
 
+/** How much Mercury learns the user's rules on its own (MER-75). Mirrors `RuleLearning` in models.py. */
+export type RuleLearning = "off" | "quiet" | "ask";
+
 /** App-wide settings (the Settings page). Mirrors `Preferences` in models.py. */
 export interface Preferences {
   /** Preselected when starting a new agent session. */
@@ -599,6 +700,8 @@ export interface Preferences {
   archive_done_tasks_after_days: number;
   /** Agent sessions get a Chrome browser (Playwright MCP). Only the user can change this. */
   agent_browser: boolean;
+  /** Suggestions after sessions (quiet, ask) and questions (ask only). Only the user can change this. */
+  rule_learning: RuleLearning;
 }
 
 /** The shell a code block's Run button uses (MER-43). Mirrors `CommandShell` in models.py. */

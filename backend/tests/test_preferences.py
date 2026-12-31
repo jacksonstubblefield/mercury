@@ -5,7 +5,7 @@ import json
 
 from mercury import config
 
-DEFAULTS = {"default_permission_mode": "acceptEdits", "default_model": "claude-opus-5-5", "agent_settings_access": "change", "agent_notifications": True, "session_open_scroll": "last_message", "archive_done_tasks_after_days": 7, "agent_browser": False}
+DEFAULTS = {"default_permission_mode": "acceptEdits", "default_model": "claude-opus-5-5", "agent_settings_access": "change", "agent_notifications": True, "session_open_scroll": "last_message", "archive_done_tasks_after_days": 7, "agent_browser": False, "rule_learning": "ask"}
 
 
 def test_defaults_when_nothing_saved(client):

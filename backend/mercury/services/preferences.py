@@ -16,13 +16,14 @@ from typing import Any
 from pydantic import ValidationError
 
 from .. import config
-from ..models import AgentSettingsAccess, Preferences
+from ..models import AgentSettingsAccess, Preferences, RuleLearning
 
 log = logging.getLogger(__name__)
 
 
 # Settings only the user can change, so an agent can't widen its own access.
-USER_ONLY = frozenset({"agent_settings_access", "agent_browser"})
+# rule_learning is the user's say on being asked and learned about, so agents can't turn it back on.
+USER_ONLY = frozenset({"agent_settings_access", "agent_browser", "rule_learning"})
 
 
 class SettingsError(ValueError):
@@ -43,6 +44,11 @@ def load() -> Preferences:
     except (OSError, ValueError, ValidationError) as exc:  # json.JSONDecodeError is a ValueError
         log.warning("ignoring unreadable %s: %s", path, exc)
         return Preferences()
+
+
+def rule_learning() -> RuleLearning:
+    """How much Mercury learns the user's rules on its own (MER-75): suggestions need quiet or ask, questions ask."""
+    return load().rule_learning
 
 
 def save(prefs: Preferences) -> Preferences:

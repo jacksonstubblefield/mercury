@@ -24,6 +24,10 @@ export default function App() {
   const [creating, setCreating] = useState(false);
   // An app page (Usage, Appearance, Settings) shown instead of the selected project.
   const [page, setPage] = useState<Page | null>(null);
+  // A doc to show in its project's Docs tab (a doc pop-up's "Open in Docs" in Settings).
+  const [openDoc, setOpenDoc] = useState<{ projectId: number; docId: number; nonce: number } | null>(null);
+  // Settings opened from a project to "What Mercury remembers", filtered to that project.
+  const [rememberedFocus, setRememberedFocus] = useState<{ projectId: number | null; nonce: number } | null>(null);
 
   // Keep run badges in the sidebar fresh.
   const reloadProjects = projects.reload;
@@ -47,6 +51,7 @@ export default function App() {
     setPage(null);
     setSelectedId(projectId);
     setOpenSession({ projectId, runId, nonce: Date.now(), scroll: "open" });
+    setOpenDoc(null);
   }, []);
 
   useEffect(() => window.mercury?.onOpenRun?.(({ projectId, runId }) => openRun(projectId, runId)), [openRun]);
@@ -80,6 +85,7 @@ export default function App() {
           setSelectedId(id);
           setPage(null);
           setOpenSession(null);
+          setOpenDoc(null);
         }}
         onNew={() => setCreating(true)}
         onReorder={(ids) => {
@@ -90,7 +96,10 @@ export default function App() {
           api.reorderProjects(ids).then(projects.setData, () => void reloadProjects());
         }}
         page={page}
-        onOpenPage={setPage}
+        onOpenPage={(p) => {
+          setPage(p);
+          setRememberedFocus(null);
+        }}
         sessions={attention.data ?? []}
         recent={recent.data ?? []}
         onOpenSession={(s) => openRun(s.project_id, s.run_id)}
@@ -105,14 +114,28 @@ export default function App() {
         ) : page === "appearance" ? (
           <AppearancePage />
         ) : page === "settings" ? (
-          <SettingsPage />
+          <SettingsPage
+            onOpenRun={openRun}
+            rememberedFocus={rememberedFocus}
+            onOpenDoc={(projectId, docId) => {
+              setPage(null);
+              setSelectedId(projectId);
+              setOpenSession(null);
+              setOpenDoc({ projectId, docId, nonce: Date.now() });
+            }}
+          />
         ) : selected ? (
           <ProjectView
             key={selected.id}
             project={selected}
             onChanged={onChanged}
             onOpenElsewhere={openRun}
+            onOpenRemembered={(projectId) => {
+              setRememberedFocus({ projectId, nonce: Date.now() });
+              setPage("settings");
+            }}
             openSession={openSession?.projectId === selected.id ? openSession : null}
+            openDoc={openDoc?.projectId === selected.id ? openDoc : null}
           />
         ) : (
           projects.data && (

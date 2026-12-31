@@ -294,6 +294,159 @@ class Doc(DocBase, table=True):
     updated_at: datetime = Field(default_factory=utcnow)
 
 
+# --------------------------------------------------------------------------- rules
+
+
+class RuleLevel(str, Enum):
+    """How firmly a rule holds (services/rules.py turns each into wording for the model; MER-D39)."""
+
+    always = "always"  # every time; if the agent can't, it stops and asks. Never cut for length.
+    usually = "usually"  # the default; the agent may depart from it for a good reason, and says so
+    leaning = "leaning"  # a tie-breaker; shortened or dropped first when the rules run long
+
+
+class RuleBase(SQLModel):
+    text: str
+    why: str = ""  # a short reason, so the agent can judge edge cases
+    level: RuleLevel = RuleLevel.usually
+    # The project it applies to; None: every project (app-wide), Scratch included.
+    project_id: Optional[int] = Field(default=None, foreign_key="project.id", index=True, ondelete="CASCADE")
+
+
+class Rule(RuleBase, table=True):
+    """One of the user's rules, given to every run in its scope (services/rules.py)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    # The session (run) it was recorded in, when an agent recorded it.
+    source_run_id: Optional[int] = Field(default=None, foreign_key="agentrun.id", ondelete="SET NULL")
+    # Sessions (their first run's id) in which the end-of-run pass saw the rule come up again, so a leaning that
+    # keeps coming up can be suggested for Usually (services/rule_suggestions.py).
+    seen_in: list[int] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+
+
+class RuleRead(RuleBase):
+    id: int
+    source_run_id: Optional[int] = None
+    # The session it was learned in, for the Settings' rules list's link: its project and title (its first prompt).
+    source_project_id: Optional[int] = None
+    source_title: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RuleCreate(RuleBase):
+    pass
+
+
+class RuleLength(SQLModel):
+    """How long the rules a run gets are, for the Settings' rules list's warning (services/rules.py, ``length``)."""
+
+    rules: int  # rule items
+    chars: int  # rule items as rendered, before any cut
+    always_chars: int  # never cut
+    flex_chars: int  # usually + leaning, which share the budget
+    budget: int
+    cut_rules: int  # usually/leaning rules left out of runs for length
+    cut_whys: int  # rules shown without their why
+    docs: int  # rules docs runs get too (from before rule items)
+    docs_chars: int
+    total_chars: int  # rule items + rules docs
+    long_chars: int  # past this total, the page suggests tidying
+    status: str  # ok, long (suggest tidying) or cut (some rules aren't reaching runs in full)
+
+
+class RuleUpdate(SQLModel):
+    text: Optional[str] = None
+    why: Optional[str] = None
+    level: Optional[RuleLevel] = None
+    project_id: Optional[int] = None  # pass null to make it app-wide; leave it out to keep the scope
+
+
+class SuggestionKind(str, Enum):
+    add = "add"  # a new rule
+    merge = "merge"  # reword an existing rule (rule_id) to take in something new, instead of a near-duplicate
+    promote = "promote"  # raise an existing rule's level (it keeps coming up, or a correction broke it)
+
+
+class SuggestionStatus(str, Enum):
+    pending = "pending"
+    accepted = "accepted"
+    dismissed = "dismissed"  # never suggested again
+
+
+class RuleSuggestion(SQLModel, table=True):
+    """A rule the end-of-run summary pass noticed, waiting for the user's yes or no (services/rule_suggestions.py)."""
+
+    id: Optional[int] = Field(default=None, primary_key=True)
+    # The project it was noticed in, whose Overview shows it (Settings shows them all).
+    project_id: int = Field(foreign_key="project.id", index=True, ondelete="CASCADE")
+    kind: SuggestionKind = SuggestionKind.add
+    text: str  # add, merge: the rule as suggested; promote: the rule's text when suggested
+    why: str = ""
+    level: RuleLevel = RuleLevel.leaning  # the suggested level (promote: the level to raise it to)
+    everywhere: bool = False  # suggested scope: all projects, rather than this one
+    # merge, promote: the rule it's about. add, once accepted: the rule it became.
+    rule_id: Optional[int] = Field(default=None, foreign_key="rule.id", ondelete="SET NULL")
+    status: SuggestionStatus = Field(default=SuggestionStatus.pending, index=True)
+    source_run_id: Optional[int] = Field(default=None, foreign_key="agentrun.id", ondelete="SET NULL")
+    # The sessions (their first run's id) it came up in.
+    seen_in: list[int] = Field(default_factory=list, sa_column=Column(JSON, nullable=False, server_default="[]"))
+    created_at: datetime = Field(default_factory=utcnow)
+    updated_at: datetime = Field(default_factory=utcnow)
+    resolved_at: Optional[datetime] = None
+
+
+class RuleSuggestionRead(SQLModel):
+    id: int
+    project_id: int
+    kind: SuggestionKind
+    text: str
+    why: str
+    level: RuleLevel
+    everywhere: bool
+    rule_id: Optional[int] = None
+    status: SuggestionStatus = SuggestionStatus.pending
+    rule: Optional[RuleRead] = None  # merge, promote: the rule as it is now; add, once accepted: the rule it became
+    sessions: int  # how many sessions it came up in
+    source_run_id: Optional[int] = None
+    source_project_id: Optional[int] = None
+    source_title: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class RuleSuggestionAccept(SQLModel):
+    """What the user changed on the card before accepting; anything left out is taken as suggested."""
+
+    text: Optional[str] = None
+    why: Optional[str] = None
+    level: Optional[RuleLevel] = None
+    everywhere: Optional[bool] = None
+
+
+class SetupChoice(SQLModel):
+    id: str
+    label: str
+    rule: str  # the rule it becomes
+
+
+class SetupQuestion(SQLModel):
+    """One of the optional questions asked when a project is created (services/setup_questions.py)."""
+
+    id: str
+    question: str
+    choices: list[SetupChoice]
+
+
+class SetupAnswers(SQLModel):
+    """Question id -> choice id; questions left out (or null) were skipped."""
+
+    answers: dict[str, Optional[str]] = {}
+    everywhere: bool = False  # keep the answers for every project, not just this one
+
+
 class DocCollectionBase(SQLModel):
     name: str
     # What belongs here, written by a person or an agent; guides filing.
@@ -762,6 +915,14 @@ class SessionOpenScroll(str, Enum):
     bottom = "bottom"  # the end of the conversation (the latest output)
 
 
+class RuleLearning(str, Enum):
+    """How much Mercury learns the user's rules on its own (MER-75). Rules the user already has apply either way."""
+
+    off = "off"  # no suggestions, no questions; agents record rules only when the user asks them to
+    quiet = "quiet"  # end-of-run suggestions ("Mercury noticed…"), but nothing asks
+    ask = "ask"  # suggestions, plus the new-project questions and agents' "Remember this?" offers
+
+
 class Preferences(SQLModel):
     """App-wide settings (the Settings page). Kept in preferences.json next to the database, like `Appearance`.
 
@@ -804,6 +965,12 @@ class Preferences(SQLModel):
         default=False,
         description="Give agent sessions a web browser: Playwright driving the user's installed Google Chrome with "
         "a fresh, empty profile. Applies from the next message. Needs Node.js (npx).",
+    )
+    rule_learning: RuleLearning = Field(
+        default=RuleLearning.ask,
+        description="How Mercury learns the user's rules: ask (suggest rules after sessions, ask a few questions "
+        "for new projects, and let agents offer to remember answers), quiet (suggestions only, no questions) or off "
+        "(none of that; agents add rules only when the user asks). Existing rules apply either way.",
     )
 
 

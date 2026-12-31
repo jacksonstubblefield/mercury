@@ -25,6 +25,7 @@ import { Markdown, TaskLinkContext, taskLinks } from "./Markdown";
 import { MoveOutButton } from "./MoveOutButton";
 import { ImageStrip, MessageImages, usePastedImages } from "./PastedImages";
 import { QUESTION_TOOL, QuestionCard } from "./QuestionCard";
+import { RememberedCard, RememberOffer } from "./Remembered";
 import { ChangesPanel, EditCard, FilesContext, type FileEdit, fileEditsFrom, isEditTool, pathKey } from "./SessionChanges";
 import { TaskModal } from "./TaskModal";
 import { useFocusMode, useFocusShortcut } from "../focusMode";
@@ -1485,6 +1486,7 @@ function Turn({
           key={e.seq}
           event={e}
           runId={run.id}
+          projectId={run.project_id}
           active={active}
           decided={decided}
           results={results}
@@ -1553,6 +1555,7 @@ function UserMessage({
 function EventItem({
   event,
   runId,
+  projectId,
   active,
   decided,
   results,
@@ -1562,6 +1565,7 @@ function EventItem({
 }: {
   event: AgentEvent;
   runId: number;
+  projectId: number;
   active: boolean; // the turn is still going
   decided: Set<string>;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1597,6 +1601,11 @@ function EventItem({
       const result = results.get(p.id);
       if (isEditTool(p.name)) return <EditCard name={p.name} input={p.input} result={result} />;
       if (p.name === CREATE_TASK_TOOL && result && !result.is_error) return <CreatedTaskCard input={p.input} result={result} />;
+      // What Mercury will remember (the user's rules), with Edit and Undo, instead of a raw tool call.
+      if ((p.name === ADD_RULE_TOOL || p.name === UPDATE_RULE_TOOL) && result && !result.is_error) {
+        return <RememberedCard added={p.name === ADD_RULE_TOOL} content={result.content} projectId={projectId} />;
+      }
+      if (p.name === OFFER_RULE_TOOL && result && !result.is_error) return <RememberOffer content={result.content} projectId={projectId} />;
       return (
         <details className="ev-tool">
           <summary>
@@ -1866,6 +1875,9 @@ function CreatedTaskCard({ input, result }: { input: Record<string, any>; result
 }
 
 const CREATE_TASK_TOOL = "mcp__mercury__create_task";
+const ADD_RULE_TOOL = "mcp__mercury__add_rule";
+const UPDATE_RULE_TOOL = "mcp__mercury__update_rule";
+const OFFER_RULE_TOOL = "mcp__mercury__offer_rule";
 const MERCURY_TOOL_PREFIX = "mcp__mercury__";
 const TASK_TOOL_LABELS: Record<string, string> = {
   list_tasks: "List tasks",
@@ -1889,6 +1901,14 @@ const SETTINGS_TOOL_LABELS: Record<string, string> = {
   get_settings: "Read settings",
   update_settings: "Change settings",
 };
+/** The user's rules (services/rules.py). */
+const RULE_TOOL_LABELS: Record<string, string> = {
+  list_rules: "List rules",
+  add_rule: "Add rule",
+  update_rule: "Update rule",
+  delete_rule: "Delete rule",
+  offer_rule: "Offer to remember",
+};
 /** Moving work out of Scratch. */
 const MOVE_OUT_TOOL_LABELS: Record<string, string> = {
   list_projects: "List projects",
@@ -1906,6 +1926,10 @@ function isTaskTool(name: string): boolean {
   return isMercuryTool(name) && name.slice(MERCURY_TOOL_PREFIX.length) in TASK_TOOL_LABELS;
 }
 
+function isRuleTool(name: string): boolean {
+  return isMercuryTool(name) && name.slice(MERCURY_TOOL_PREFIX.length) in RULE_TOOL_LABELS;
+}
+
 function isMoveOutTool(name: string): boolean {
   return isMercuryTool(name) && name.slice(MERCURY_TOOL_PREFIX.length) in MOVE_OUT_TOOL_LABELS;
 }
@@ -1917,6 +1941,7 @@ function toolLabel(name: string): string {
     TASK_TOOL_LABELS[short] ??
     DOC_TOOL_LABELS[short] ??
     SETTINGS_TOOL_LABELS[short] ??
+    RULE_TOOL_LABELS[short] ??
     MOVE_OUT_TOOL_LABELS[short] ??
     name
   );
@@ -1939,6 +1964,16 @@ function settingsToolSummary(input: Record<string, any>): string {
   return Object.entries(changes)
     .map(([k, v]) => `${k} → ${typeof v === "string" ? v : JSON.stringify(v)}`)
     .join(", ");
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function ruleToolSummary(input: Record<string, any>): string {
+  const parts: string[] = [];
+  if (input.rule_id != null) parts.push(`rule ${input.rule_id}`);
+  if (input.level) parts.push(`[${input.level}${input.scope === "everywhere" ? ", everywhere" : ""}]`);
+  else if (input.scope) parts.push(`[${input.scope}]`);
+  if (input.text) parts.push(input.text);
+  return parts.join(" ");
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1977,6 +2012,7 @@ function toolSummary(name: string, input: Record<string, any>): string {
   if (isTaskTool(name)) return taskToolSummary(input);
   if (name === `${MERCURY_TOOL_PREFIX}update_settings`) return settingsToolSummary(input);
   if (isMoveOutTool(name)) return moveOutToolSummary(input);
+  if (isRuleTool(name)) return ruleToolSummary(input);
   if (isMercuryTool(name)) return docToolSummary(input);
   const v = input.command ?? input.file_path ?? input.path ?? input.pattern ?? input.url ?? input.description ?? input.query;
   if (typeof v !== "string") return "";

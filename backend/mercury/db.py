@@ -108,6 +108,8 @@ _ADDED_COLUMNS = [
     ("agentrun", "branch", "VARCHAR"),
     ("agentrun", "base_branch", "VARCHAR"),
     ("project", "worktree_setup", "VARCHAR"),
+    # Sessions a rule came up in again (MER-73).
+    ("rule", "seen_in", "JSON NOT NULL DEFAULT '[]'"),
 ]
 
 
